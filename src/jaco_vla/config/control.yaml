@@ -5,7 +5,7 @@ vla_client:
     base_quaternion_world: [0.0, 0.0, 0.0, 1.0]  # Set base orientation in policy world (xyzw).
     action_translation_scale: 0.05  # Convert policy translation deltas to metres.
     action_rotation_scale: 0.5  # Convert policy rotation vectors to radians.
-    finger_open: [0.6, 0.6]  # Finger positions [left,right] representing an open gripper.
+    finger_open: [0.0, 0.0]  # Finger positions [left,right] representing an open gripper.
     finger_closed: [1.4, 1.4]  # Finger positions [left,right] representing a closed gripper.
     replan_steps: 10  # Actions executed per prediction; cannot exceed the returned chunk length.
     overview_warmup_s: 5.0  # Discard initial overview frames while camera colors stabilize.

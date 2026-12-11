@@ -54,6 +54,7 @@ def configure(context):
             LaunchConfiguration("instruction"), value_type=str
         ),
         "dry_run": config["dry_run"] == "true",
+        "run_policy": config["run_policy"] == "true",
         "trajectory_dir": ParameterValue(config["trajectory_dir"], value_type=str),
     }
     if config["server_url"]:
@@ -139,7 +140,7 @@ def configure(context):
             )
 
     remote = config["ssh_target"]
-    if remote:
+    if remote and config["run_policy"] == "true":
         if remote.startswith("-") or any(char.isspace() for char in remote):
             raise ValueError("ssh_target must be a single SSH host alias or user@host")
 
@@ -203,8 +204,14 @@ def generate_launch_description():
             description="Optional initial [x, y, z] in metres in the robot base frame; preserve starting orientation",
         ),
         DeclareLaunchArgument(
+            "run_policy",
+            default_value="true",
+            choices=["true", "false"],
+            description="Query and execute policy actions after startup; false only positions the arm and stays idle",
+        ),
+        DeclareLaunchArgument(
             "trajectory_dir",
-            default_value="task0",
+            default_value="None",
             description="Rollout dataset directory; None disables recording",
         ),
         DeclareLaunchArgument(

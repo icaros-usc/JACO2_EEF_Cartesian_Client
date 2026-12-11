@@ -2,7 +2,8 @@
 # Match capture settings to your lighting and the policy's training conditions.
 overview:
   serial_no: '_147322072337'
-  # Disable unused infrared and IMU streams.
+  # Only RGB is consumed; unused depth also consumes shared USB bandwidth.
+  enable_depth: false
   enable_infra1: false
   enable_infra2: false
   enable_gyro: false
@@ -16,7 +17,8 @@ overview:
 
 wrist:
   serial_no: '_845112070736'
-  # Disable unused infrared and IMU streams.
+  # Only RGB is consumed; unused depth also consumes shared USB bandwidth.
+  enable_depth: false
   enable_infra1: false
   enable_infra2: false
   enable_gyro: false

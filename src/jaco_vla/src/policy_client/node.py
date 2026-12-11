@@ -12,6 +12,7 @@ import numpy as np
 import rclpy
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped
+from jaco_vla_interfaces.action import CartesianMove
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.action import ActionClient
 from rclpy.node import Node
@@ -20,8 +21,6 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image, JointState
 from std_msgs.msg import Empty, String
 from std_srvs.srv import Trigger
-
-from jaco_vla_interfaces.action import CartesianMove
 
 from .core import (
     action_to_base,
@@ -42,6 +41,7 @@ FINGER_JOINTS = ("j2n6s200_joint_finger_1", "j2n6s200_joint_finger_2")
 # Startup positioning uses measured feedback, independent of timed-goal success.
 INITIAL_POSITION_TOLERANCE_M = 0.005
 INITIAL_ORIENTATION_TOLERANCE_RAD = math.radians(5)
+INITIAL_FINGER_TOLERANCE_RAD = math.radians(2)
 INITIAL_POSE_TIMEOUT_S = 30.0
 
 # Required ROS parameter types; values come from control.yaml and launch arguments.
@@ -94,12 +94,15 @@ class VLAClient(Node):
             Parameter.Type.DOUBLE_ARRAY,
             ParameterDescriptor(read_only=True),
         ).value
+        self.config["run_policy"] = self.declare_parameter(
+            "run_policy", True, ParameterDescriptor(read_only=True)
+        ).value
         self._validate_config()
         directory = self.declare_parameter(
             "trajectory_dir", "None", ParameterDescriptor(read_only=True)
         ).value
         self.recorder = None
-        if directory.strip().lower() not in ("", "none"):
+        if self.config["run_policy"] and directory.strip().lower() not in ("", "none"):
             from .recording import RolloutRecorder
 
             self.recorder = RolloutRecorder(
@@ -280,41 +283,55 @@ class VLAClient(Node):
         self.startup_pending, self.startup_reason = False, ""
         self.enabled, self.phase = True, "idle"
         self.epoch += 1
+        position, quaternion = self._pose()
         xyz = self.config["gripper_xyz"]
-        if xyz is not None:
-            if self.config["dry_run"]:
-                self.get_logger().info(
-                    f"DRY RUN initial gripper_xyz={xyz.tolist()}; no goals sent"
-                )
-            else:
-                _, quaternion = self._pose()
-                fingers = [self.joints[name] for name in FINGER_JOINTS]
-                self.initial_target = (xyz, quaternion, fingers)
-                self.initial_pose_deadline = time.monotonic() + INITIAL_POSE_TIMEOUT_S
-                self.startup_reason = "initial gripper pose"
-                self.get_logger().info(
-                    f"Moving to initial base-frame gripper_xyz={xyz.tolist()} before inference"
-                )
+        if xyz is None:
+            xyz = position
+        fingers = self.config["finger_open"]
+        if self.config["dry_run"]:
+            self.get_logger().info(
+                f"DRY RUN initial gripper_xyz={xyz.tolist()}, "
+                f"finger_open={fingers.tolist()}; no goals sent"
+            )
+        else:
+            self.initial_target = (xyz, quaternion, fingers)
+            self.initial_pose_deadline = time.monotonic() + INITIAL_POSE_TIMEOUT_S
+            self.startup_reason = "initial gripper pose and open fingers"
+            self.get_logger().info(
+                f"Moving to initial base-frame gripper_xyz={xyz.tolist()} "
+                "and opening fingers"
+            )
         if self.initial_target is None:
-            self.get_logger().info("Startup ready; inference started automatically")
+            self.get_logger().info(
+                "Startup ready; inference started automatically"
+                if self.config["run_policy"]
+                else "Startup ready; policy disabled, remaining idle"
+            )
 
     def _move_to_initial_pose(self, now):
         """Repeat timed goals until feedback reaches the base-frame startup pose.
 
-        Preserve the orientation and finger positions captured at startup. These
+        Preserve the starting orientation and open both fingers to finger_open. These
         positioning goals are neither policy actions nor recorded rollout steps.
         """
         target_position, target_quaternion, fingers = self.initial_target
         position, quaternion = self._pose()
         position_error = np.linalg.norm(target_position - position)
+        measured_fingers = np.array([self.joints[name] for name in FINGER_JOINTS])
+        finger_error = np.max(np.abs(measured_fingers - fingers))
         # q and -q represent the same orientation.
         orientation_alignment = abs(np.dot(target_quaternion, quaternion))
         if (
             position_error <= INITIAL_POSITION_TOLERANCE_M
             and orientation_alignment >= math.cos(INITIAL_ORIENTATION_TOLERANCE_RAD / 2)
+            and finger_error <= INITIAL_FINGER_TOLERANCE_RAD
         ):
             self.initial_target, self.startup_reason = None, ""
-            self.get_logger().info("Initial gripper pose reached; starting inference")
+            self.get_logger().info(
+                "Initial gripper pose reached and fingers open; starting inference"
+                if self.config["run_policy"]
+                else "Initial gripper pose reached and fingers open; policy disabled, remaining idle"
+            )
             return
         self._send_goal(target_position, target_quaternion, fingers, now)
 
@@ -339,6 +356,7 @@ class VLAClient(Node):
         status = {
             "enabled": self.enabled,
             "dry_run": self.config["dry_run"],
+            "run_policy": self.config["run_policy"],
             "phase": self.phase,
             "waiting_for": self.startup_reason,
             "fault": self.fault,
@@ -430,7 +448,7 @@ class VLAClient(Node):
             self._ready()
             if self.initial_target is not None and now > self.initial_pose_deadline:
                 raise RuntimeError(
-                    "Initial gripper pose was not reached before timeout"
+                    "Initial gripper pose or open fingers were not reached before timeout"
                 )
             if self.phase == "executing" and now > self.deadline:
                 raise RuntimeError(f"{self.phase} deadline exceeded")
@@ -439,6 +457,8 @@ class VLAClient(Node):
                 return
             if self.initial_target is not None:
                 self._move_to_initial_pose(now)
+                return
+            if not self.config["run_policy"]:
                 return
             if self.action_plan:
                 self._dispatch(self.action_plan.popleft(), now)

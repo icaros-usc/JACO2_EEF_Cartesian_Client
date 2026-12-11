@@ -24,7 +24,8 @@ build/launch terminal. The prefix must contain `include/` and `lib/` or `lib64/`
 Edit `src/jaco_vla/config/` for your setup:
 
 - `cameras.yaml`: set serial numbers (keep the `_` prefix and quotes) and capture
-  settings separately in the `overview` and `wrist` groups.
+  settings separately in the `overview` and `wrist` groups. Only RGB is used;
+  keep unused depth, infrared and IMU streams disabled to reduce USB bandwidth.
 - `control.yaml`: set driver speeds, tool calibration and policy settings.
   Set `kinova_frame_type` to `fixed` (default) or `rotating`. Fixed preserves
   orientation during translation; rotating allows automatic orientation changes.
@@ -63,11 +64,21 @@ can be offline; the local control utilities still start:
 Camera drivers start by default. Use `launch_cameras:=false` if they already run
 separately, and `view_camera_images:=true` to open raw camera viewers.
 
-Add `gripper_xyz:='[0.2, -0.25, 0.5]'` to move to an initial gripper position in
-metres in the robot base frame, preserving the starting orientation and finger
-positions. The rollout waits for feedback within 5 mm and 5 degrees; failure to
-reach the pose within 30 seconds stops startup. Omit it to start at the current
-pose. `dry_run:=true` only previews this move. Positioning is excluded from recordings.
+Startup opens both fingers to `finger_open`, with either `run_policy` setting.
+Add `gripper_xyz:='[0.2, -0.25, 0.5]'` to also move to an initial gripper position
+in metres in the robot base frame, preserving the starting orientation. Omit it
+to keep the current arm pose. Startup waits for the arm within 5 mm and 5 degrees
+and both fingers within 2 degrees; a 30-second timeout stops startup.
+`dry_run:=true` only previews these moves. Startup moves are excluded from recordings.
+
+Use `run_policy:=false` to finish initial positioning and remain idle with the
+driver and cameras running. This skips policy queries, the SSH tunnel, and rollout
+recording. For example:
+
+```bash
+./scripts/run.sh sim:=real view_camera_images:=true run_policy:=false \
+  gripper_xyz:='[0.2, -0.25, 0.5]'
+```
 
 Add `trajectory_dir:=./rollouts` to record one episode per launch; the default
 `trajectory_dir:=None` disables recording. Nintendo control needs no `instruction`;
