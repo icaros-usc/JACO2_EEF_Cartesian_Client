@@ -45,6 +45,7 @@ def configure(context):
         driver_parameters["osc_model"] = LaunchConfiguration("osc_model")
     else:
         driver_executable = "jaco_native_cartesian"
+    config_dir = Path(get_package_share_directory("jaco_vla")) / "config"
     driver = Node(
         package="jaco_vla",
         executable=driver_executable,
@@ -52,6 +53,8 @@ def configure(context):
         namespace="/",
         output="screen",
         parameters=[
+            str(config_dir / f"{controller}.yaml"),
+            # A custom control_config can still supply overrides for the driver.
             LaunchConfiguration("control_config"),
             driver_parameters,
         ],
@@ -237,7 +240,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "control_config",
             default_value=str(own / "config" / "control.yaml"),
-            description="Driver motion settings and policy client parameters",
+            description="Shared policy and timing parameters, with optional driver overrides",
         ),
         DeclareLaunchArgument(
             "osc_model",

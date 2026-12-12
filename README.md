@@ -42,28 +42,42 @@ rosdep update
 For a nonstandard SDK installation, set `KINOVA_SDK_ROOT` to its prefix in each
 build/launch terminal. The prefix must contain `include/` and `lib/` or `lib64/`.
 
-Edit `src/jaco_vla/config/` for your setup:
+Edit the files in `src/jaco_vla/config/` for your setup. The launch loads the
+driver configuration selected by `controller`, followed by `control.yaml`.
+Values in `control.yaml` take precedence when both files define the same setting.
 
 - `cameras.yaml`: set serial numbers (keep the `_` prefix and quotes) and capture
   settings separately in the `overview` and `wrist` groups. Only RGB is used;
   keep unused depth, infrared and IMU streams disabled to reduce USB bandwidth.
-- `control.yaml` configures the policy and both arm drivers. Set
+- `control.yaml` contains the shared policy settings and driver timing, including
+  `action_duration_s` and `command_watchdog_s`. Set
   `base_position_world` (metres) and `base_quaternion_world` (xyzw) to the
   robot base pose in the policy's world frame.
   Set `action_translation_scale` and `action_rotation_scale` to convert returned
   normalized deltas to metres and radians. The defaults are 0.05 m and 0.5 rad
   per unit along each world axis. Images retain capture resolution for server
   preprocessing.
-- The OSC defaults use the training gains and hardware limits for torque and joint
-  speed. The `tool_translation` and `tool_rotation` offsets are relative to
-  MuJoCo's `grip_site`, which lies 17.5 mm along the nominal SDK TCP's positive z
-  axis. Verify `kinova_velocity_scale` for your firmware. The default `2.0`
-  follows the Kinova ROS driver's correction for half-speed joint velocity readings.
-- The `cartesian_tool_translation` and `cartesian_tool_rotation` offsets are
-  relative to the SDK TCP. An older configuration without these two fields uses
-  `tool_translation` and `tool_rotation` in Cartesian mode. For real hardware in
-  Cartesian mode, set `kinova_frame_type` to match the Kinova SDK GUI. The default
-  is `rotating`. The driver checks the firmware setting at startup.
+- `osc.yaml` contains the OSC gains, torque and joint speed limits, finger
+  timing, and tool calibration. The `tool_translation` and `tool_rotation`
+  offsets are relative to MuJoCo's `grip_site`, which lies 17.5 mm along the
+  nominal SDK TCP's positive z axis. Verify `kinova_velocity_scale` for your
+  firmware. The default `2.0` follows the Kinova ROS driver's correction for
+  half-speed joint velocity readings.
+- `cartesian.yaml` contains the Cartesian velocity limits, Kinova SDK frame type,
+  and tool calibration. The `tool_translation` and `tool_rotation` offsets are
+  relative to the SDK TCP. For real hardware, set `kinova_frame_type` to match
+  the Kinova SDK GUI. The default is `rotating`. The driver checks the firmware
+  setting at startup.
+
+Use `control_config:=/path/to/control.yaml` to load an existing custom shared or
+combined configuration. In a combined file, the Cartesian driver gives the
+legacy `cartesian_tool_translation` and `cartesian_tool_rotation` pair precedence
+over the generic tool offsets. To split a combined configuration, keep the
+`vla_client` block and shared driver timing in `control.yaml`. Move mode-specific
+parameters under `ros__parameters` in `osc.yaml` or `cartesian.yaml`. Launch passes
+each file only to its selected driver, so these files use the `/**` node pattern.
+Move any legacy `cartesian_tool_*` values into the corresponding `tool_*` fields
+in `cartesian.yaml`.
 
 Connect exactly one arm and close the Kinova SDK GUI before launching.
 Initialize the fingers with the native Kinova joystick before launching; opening

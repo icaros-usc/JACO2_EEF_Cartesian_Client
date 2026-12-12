@@ -1,0 +1,8 @@
+# Launch passes this file only to the native Cartesian driver.
+/**:
+  ros__parameters:
+    kinova_frame_type: rotating  # Match the SDK GUI (fixed or rotating).
+    tool_translation: [0.0, 0.0, 0.0]  # Tool offset in SDK TCP axes (m).
+    tool_rotation: [0.0, 0.0, 0.0, 1.0]  # Tool orientation in SDK TCP axes (xyzw).
+    translation_speed_m_s: 0.06
+    rotation_speed_rad_s: 0.3

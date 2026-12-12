@@ -126,7 +126,7 @@ private:
     try {
       return declare_parameter<T>(name, descriptor);
     } catch (const rclcpp::exceptions::UninitializedStaticallyTypedParameterException &) {
-      throw std::runtime_error("Missing required parameter '" + name + "'; load control.yaml");
+      throw std::runtime_error("Missing required parameter '" + name + "' in the OSC settings");
     }
   }
 

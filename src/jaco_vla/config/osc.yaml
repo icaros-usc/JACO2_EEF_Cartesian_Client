@@ -1,0 +1,12 @@
+# Launch passes this file only to the OSC driver.
+/**:
+  ros__parameters:
+    tool_translation: [0.0, 0.0, 0.0]  # Tool offset in robosuite grip_site axes (m).
+    tool_rotation: [0.0, 0.0, 0.0, 1.0]  # Tool orientation in grip_site axes (xyzw).
+    osc_kp: 150.0  # robosuite OSC_POSE proportional gain for all six components.
+    osc_damping_ratio: 1.0
+    osc_uncouple_pos_ori: true
+    joint_torque_limits_nm: [8.0, 8.0, 6.0, 3.0, 3.0, 3.0]  # SDK commands, before firmware gravity.
+    max_joint_speed_rad_s: 0.6  # Exit if measured speed exceeds this on any arm joint.
+    kinova_velocity_scale: 2.0  # Kinova ROS compensates for SDK-reported half-speed.
+    finger_motion_s: 2.8  # Upper bound on a changed aperture's position-mode segment.

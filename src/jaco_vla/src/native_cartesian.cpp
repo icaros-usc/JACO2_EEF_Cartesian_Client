@@ -53,7 +53,7 @@ static void check_sdk_result(int code, const char * operation)
 }
 #define CHECK_SDK(call) check_sdk_result(call, #call)
 
-// Required, validated motion settings supplied by control.yaml.
+// Required, validated motion settings supplied by the shared and native configuration.
 struct MotionLimits
 {
   double translation_speed_m_s;
@@ -253,7 +253,7 @@ private:
       return declare_parameter<T>(name, descriptor);
     } catch (const rclcpp::exceptions::UninitializedStaticallyTypedParameterException &) {
       throw std::runtime_error(
-        "Missing required parameter '" + name + "'; load control.yaml and supply launch arguments");
+        "Missing required parameter '" + name + "' in the native Cartesian settings");
     }
   }
 
