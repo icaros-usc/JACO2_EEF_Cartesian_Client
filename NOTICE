@@ -4,7 +4,8 @@ licenses and robot assets are preserved in the local development archive.
 Source: https://github.com/personalrobotics/ada_ros2
 Snapshot: 563d6e0e460f081ecad4e6bbfd32f937c7998d30 (October 12, 2026).
 The distributed runtime consists of jaco_vla and jaco_vla_interfaces, including
-a Cartesian endpoint that sends joint torques using the Kinova SDK. Robot description, IMU,
+a Cartesian endpoint backed by either Kinova Cartesian control or local joint
+torque control. Robot description, IMU,
 camera-extrinsics, MoveIt and ros2_control packages are archived locally under
 the Git-ignored .dev/ directory and are not part of the distributed runtime.
 

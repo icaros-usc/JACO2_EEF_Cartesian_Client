@@ -1,4 +1,4 @@
-"""Gen2 operational-space torque control, observations, and an optional SSH tunnel."""
+"""Gen2 control, observations, and an optional SSH tunnel."""
 
 import math
 from pathlib import Path
@@ -38,19 +38,26 @@ def configure(context):
     # This callback already has a runtime context, so immediate values can
     # be read directly. Deferred substitutions remain in action definitions.
     config = context.launch_configurations
-    sim = config["sim"]
+    controller = config["controller"]
+    driver_parameters = {"sim": config["sim"]}
+    if controller == "osc":
+        driver_executable = "jaco_cartesian"
+        driver_parameters["osc_model"] = LaunchConfiguration("osc_model")
+    else:
+        driver_executable = "jaco_native_cartesian"
     driver = Node(
         package="jaco_vla",
-        executable="jaco_cartesian",
+        executable=driver_executable,
         name="jaco_cartesian",
         namespace="/",
         output="screen",
         parameters=[
             LaunchConfiguration("control_config"),
-            {"sim": sim, "osc_model": LaunchConfiguration("osc_model")},
+            driver_parameters,
         ],
     )
     client_overrides = {
+        "controller": controller,
         "instruction": ParameterValue(
             LaunchConfiguration("instruction"), value_type=str
         ),
@@ -153,7 +160,7 @@ def configure(context):
         actions.extend(required_process(tunnel, "SSH tunnel exited"))
 
     # Launch order does not guarantee readiness; the client waits for observations.
-    actions.extend(required_process(driver, "OSC torque driver exited"))
+    actions.extend(required_process(driver, f"Jaco {controller} driver exited"))
     actions.extend(required_process(client, "VLA client exited"))
     return actions
 
@@ -161,6 +168,12 @@ def configure(context):
 def generate_launch_description():
     own = Path(get_package_share_directory("jaco_vla"))
     arguments = [
+        DeclareLaunchArgument(
+            "controller",
+            default_value="osc",
+            choices=["osc", "cartesian"],
+            description="Select local OSC torque control or Kinova native Cartesian control",
+        ),
         DeclareLaunchArgument(
             "sim",
             default_value="mock",

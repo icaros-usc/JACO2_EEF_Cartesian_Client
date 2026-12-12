@@ -38,16 +38,20 @@ def pose_to_world(position, quaternion, base_position_world, base_quaternion_wor
     return world_position, world_rotation.as_quat()
 
 
-def action_to_base(action, base_quaternion_world, translation_scale, rotation_scale):
-    """Clip and scale a world-frame policy delta (7,) and rotate it to the base.
+def action_to_base(
+    action, base_quaternion_world, translation_scale, rotation_scale, *, clip_arm=True
+):
+    """Scale a world-frame policy delta (7,) and rotate it to the base.
 
     Action is [dx, dy, dz, rx, ry, rz, grip]. The positive scalar scales convert
     policy translation units to metres and rotation-vector units to radians.
     The base quaternion (4,) is xyzw in world; grip is in [-1, 1].
-    Return a new array; displacement deltas need no origin offset and grip is unchanged.
+    OSC clips arm components to [-1, 1] before scaling. Native Cartesian control
+    uses direct scaling with clip_arm=False. Return a new array.
     """
     base_action = finite_vector(action, 7).copy()
-    np.clip(base_action[:6], -1, 1, out=base_action[:6])
+    if clip_arm:
+        np.clip(base_action[:6], -1, 1, out=base_action[:6])
     base_action[:3] *= translation_scale
     base_action[3:6] *= rotation_scale
     world_to_base = Rotation.from_quat(

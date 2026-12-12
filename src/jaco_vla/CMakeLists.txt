@@ -12,6 +12,7 @@ find_package(rclcpp_action REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
+find_package(tf2 REQUIRED)
 
 set(MUJOCO_ROOT "" CACHE PATH "MuJoCo 3.3.7 installation prefix")
 find_path(MUJOCO_INCLUDE_DIR mujoco/mujoco.h
@@ -41,22 +42,27 @@ if(NOT KINOVA_API_INCLUDE_DIR OR NOT EXISTS "${KINOVA_API_INCLUDE_DIR}/KinovaTyp
 endif()
 
 add_executable(jaco_cartesian src/cartesian.cpp)
-target_compile_features(jaco_cartesian PRIVATE cxx_std_17)
-if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  target_compile_options(jaco_cartesian PRIVATE -Wall -Wextra -Wpedantic)
-endif()
-target_include_directories(jaco_cartesian SYSTEM PRIVATE
-  "${KINOVA_API_INCLUDE_DIR}" "${MUJOCO_INCLUDE_DIR}")
-target_link_libraries(jaco_cartesian Eigen3::Eigen
-  "${KINOVA_COMM_LIBRARY}" "${KINOVA_USB_LIBRARY}" "${MUJOCO_LIBRARY}")
-set_target_properties(jaco_cartesian PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
-ament_target_dependencies(jaco_cartesian rclcpp rclcpp_action rcl_interfaces
-  sensor_msgs geometry_msgs std_msgs std_srvs jaco_vla_interfaces)
+add_executable(jaco_native_cartesian src/native_cartesian.cpp)
+set(DRIVER_TARGETS jaco_cartesian jaco_native_cartesian)
+foreach(driver IN LISTS DRIVER_TARGETS)
+  target_compile_features(${driver} PRIVATE cxx_std_17)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(${driver} PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  target_include_directories(${driver} SYSTEM PRIVATE "${KINOVA_API_INCLUDE_DIR}")
+  target_link_libraries(${driver} "${KINOVA_COMM_LIBRARY}" "${KINOVA_USB_LIBRARY}")
+  set_target_properties(${driver} PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
+  ament_target_dependencies(${driver} rclcpp rclcpp_action rcl_interfaces
+    sensor_msgs geometry_msgs std_msgs std_srvs jaco_vla_interfaces)
+endforeach()
+target_include_directories(jaco_cartesian SYSTEM PRIVATE "${MUJOCO_INCLUDE_DIR}")
+target_link_libraries(jaco_cartesian Eigen3::Eigen "${MUJOCO_LIBRARY}")
+ament_target_dependencies(jaco_native_cartesian tf2)
 
 ament_python_install_package(policy_client PACKAGE_DIR src/policy_client)
 ament_get_python_install_dir(PYTHON_INSTALL_DIR)
 install(FILES src/dataset_utils.py DESTINATION "${PYTHON_INSTALL_DIR}")
-install(TARGETS jaco_cartesian DESTINATION lib/${PROJECT_NAME})
+install(TARGETS ${DRIVER_TARGETS} DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/vla_client.py
   DESTINATION lib/${PROJECT_NAME} RENAME vla_client)
 install(PROGRAMS scripts/nintendo_server.py

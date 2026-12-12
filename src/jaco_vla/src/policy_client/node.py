@@ -24,6 +24,7 @@ from std_srvs.srv import Trigger
 
 from .core import (
     action_to_base,
+    apply_delta,
     finite_vector,
     normalize_quaternion,
     pose_to_world,
@@ -96,6 +97,9 @@ class VLAClient(Node):
         self.config["run_policy"] = self.declare_parameter(
             "run_policy", True, ParameterDescriptor(read_only=True)
         ).value
+        self.config["controller"] = self.declare_parameter(
+            "controller", "osc", ParameterDescriptor(read_only=True)
+        ).value
         self._validate_config()
         directory = self.declare_parameter(
             "trajectory_dir", "None", ParameterDescriptor(read_only=True)
@@ -158,10 +162,13 @@ class VLAClient(Node):
         self.create_timer(0.005, self._tick)
         self.create_timer(1.0, self._status)
         self.get_logger().info(
-            f"Waiting for startup readiness; dry_run={self.config['dry_run']}."
+            f"Waiting for startup readiness (controller={self.config['controller']}, "
+            f"dry_run={self.config['dry_run']})."
         )
 
     def _validate_config(self):
+        if self.config["controller"] not in ("osc", "cartesian"):
+            raise ValueError("controller must be osc or cartesian")
         if self.config["gripper_xyz"] is not None:
             try:
                 self.config["gripper_xyz"] = finite_vector(
@@ -240,10 +247,10 @@ class VLAClient(Node):
             or time.monotonic() - self.pose_received_at
             > self.config["sensor_timeout_s"]
         ):
-            raise RuntimeError("Missing/stale OSC end-effector pose")
+            raise RuntimeError("Missing/stale end-effector pose")
         msg = self.current_pose
         if msg.header.frame_id != BASE_FRAME:
-            raise RuntimeError(f"OSC end-effector pose must use frame {BASE_FRAME}")
+            raise RuntimeError(f"End-effector pose must use frame {BASE_FRAME}")
         p, q = msg.pose.position, msg.pose.orientation
         return finite_vector([p.x, p.y, p.z], 3), normalize_quaternion(
             [q.x, q.y, q.z, q.w]
@@ -269,7 +276,7 @@ class VLAClient(Node):
                     raise RuntimeError(f"Missing/stale {key} image")
         self._pose()
         if not self.motion.server_is_ready():
-            raise RuntimeError("OSC Cartesian action server unavailable")
+            raise RuntimeError("Cartesian action server unavailable")
 
     def _start_when_ready(self):
         """Start once after readiness; a later stop or fault requires a restart."""
@@ -359,6 +366,7 @@ class VLAClient(Node):
     def _status(self):
         status = {
             "enabled": self.enabled,
+            "controller": self.config["controller"],
             "dry_run": self.config["dry_run"],
             "run_policy": self.config["run_policy"],
             "phase": self.phase,
@@ -472,15 +480,16 @@ class VLAClient(Node):
             self.stop(f"Client fault: {exc}")
 
     def _dispatch(self, action, now):
-        """Clip and scale a world-frame policy delta, then send it in base axes."""
+        """Send an OSC delta or native Cartesian pose in the robot base frame."""
         action_log = (
             "policy action [dx, dy, dz, rx, ry, rz, grip] "
             "(world frame, policy units): "
             f"{np.array2string(action, precision=6, suppress_small=True, max_line_width=160)}"
         )
+        use_osc = self.config["controller"] == "osc"
+        position, quaternion = self._pose()
         step = None
         if self.recorder is not None and not self.config["dry_run"]:
-            position, quaternion = self._pose()
             step = (
                 self.images["overview"][0],
                 self.images["wrist"][0],
@@ -493,6 +502,7 @@ class VLAClient(Node):
             self.config["base_quaternion_world"],
             self.config["action_translation_scale"],
             self.config["action_rotation_scale"],
+            clip_arm=use_osc,
         )
         fingers = self.config["finger_open"] + ((action[6] + 1) / 2) * (
             self.config["finger_closed"] - self.config["finger_open"]
@@ -501,10 +511,14 @@ class VLAClient(Node):
             self.get_logger().info(f"DRY RUN {action_log}; no goals sent")
             return
         self.get_logger().info(f"Executing {action_log}")
-        self._send_goal(fingers, now, delta=action[:6], step=step)
+        if use_osc:
+            self._send_goal(fingers, now, delta=action[:6], step=step)
+        else:
+            target = apply_delta(position, quaternion, action)
+            self._send_goal(fingers, now, target=target, step=step)
 
     def _send_goal(self, fingers, now, *, delta=None, target=None, step=None):
-        """Send a base-frame delta or initial absolute pose and two finger angles.
+        """Send a base-frame delta or absolute pose and two finger angles.
 
         Delta is [metres, axis-angle radians]. Absolute pose is (metres, xyzw).
         Finger positions are calibrated radians in left, right order.

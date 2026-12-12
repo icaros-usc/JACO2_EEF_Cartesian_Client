@@ -1,10 +1,15 @@
 # Jaco VLA
 
-ROS 2 Humble client for a remote VLA model and local operational-space torque
-control of a non-spherical Kinova Jaco Gen2 6DOF/two-finger arm (`j2n6s200`). Use
-Ubuntu 22.04, x86-64 and system Python 3.10.
+ROS 2 Humble client for a remote VLA model and a non-spherical Kinova Jaco Gen2
+6DOF/two-finger arm (`j2n6s200`). Use Ubuntu 22.04, x86-64 and system Python 3.10.
+The launch argument `controller` selects the arm driver. Both modes use the same
+VLA connection, observation format, cameras, and recording options. Both drivers
+serve `/jaco_cartesian/move` and publish state through the same ROS topics.
 
-The controller follows LIBERO's fixed-impedance `OSC_POSE` from robosuite 1.4.1,
+- `controller:=osc` (default) computes joint torques locally using operational-space control.
+- `controller:=cartesian` uses the original Kinova Cartesian velocity interface and firmware IK.
+
+The OSC driver follows LIBERO's fixed-impedance `OSC_POSE` from robosuite 1.4.1,
 using `MountedJaco6DOF` and `JacoTwoFingerGripper` at revision `9adfc8f` of the
 `straight_fingers` fork. The local loop evaluates the matching MuJoCo arm and
 gripper model from measured joint feedback. It streams joint torques directly
@@ -16,9 +21,10 @@ through the Gen2 USB SDK, using the same actuator command as Kinova's ROS driver
 
 Install [ROS Humble](https://docs.ros.org/en/humble/Installation/Ubuntu-Install-Debs.html)
 and the [Kinova Gen2 SDK](https://github.com/Kinovarobotics/kinova-ros), including
-USB permissions. Install the [MuJoCo 3.3.7 Linux x86-64 release](https://github.com/google-deepmind/mujoco/releases/tag/3.3.7)
-and set `MUJOCO_ROOT` to the extracted directory containing `include/` and `lib/`
-in the build terminal. Run these Bash commands from the project root after
+USB permissions. The workspace builds both drivers and requires the
+[MuJoCo 3.3.7 Linux x86-64 release](https://github.com/google-deepmind/mujoco/releases/tag/3.3.7).
+Set `MUJOCO_ROOT` to the extracted directory containing `include/` and `lib/` in
+the build terminal. Run these Bash commands from the project root after
 downloading the archive there.
 
 ```bash
@@ -41,19 +47,23 @@ Edit `src/jaco_vla/config/` for your setup:
 - `cameras.yaml`: set serial numbers (keep the `_` prefix and quotes) and capture
   settings separately in the `overview` and `wrist` groups. Only RGB is used;
   keep unused depth, infrared and IMU streams disabled to reduce USB bandwidth.
-- `control.yaml` configures the policy, OSC gains and joint limits. Its defaults
-  use the training gains and explicit hardware limits for torque and joint speed.
-  Set `base_position_world` (metres) and `base_quaternion_world` (xyzw) to the
+- `control.yaml` configures the policy and both arm drivers. Set
+  `base_position_world` (metres) and `base_quaternion_world` (xyzw) to the
   robot base pose in the policy's world frame.
   Set `action_translation_scale` and `action_rotation_scale` to convert returned
   normalized deltas to metres and radians. The defaults are 0.05 m and 0.5 rad
-  per unit along each world axis. The client clips each component to `[-1, 1]`
-  before scaling. Images retain capture resolution for server preprocessing.
-  `tool_translation` and `tool_rotation` add a calibration offset in MuJoCo's
-  `grip_site` frame. The model already places that site 17.5 mm along the nominal
-  SDK TCP's positive z axis. The default identity uses the training site directly.
-  Verify `kinova_velocity_scale` for your firmware. The default `2.0` follows
-  the Kinova ROS driver's correction for half-speed joint velocity readings.
+  per unit along each world axis. Images retain capture resolution for server
+  preprocessing.
+- The OSC defaults use the training gains and hardware limits for torque and joint
+  speed. The `tool_translation` and `tool_rotation` offsets are relative to
+  MuJoCo's `grip_site`, which lies 17.5 mm along the nominal SDK TCP's positive z
+  axis. Verify `kinova_velocity_scale` for your firmware. The default `2.0`
+  follows the Kinova ROS driver's correction for half-speed joint velocity readings.
+- The `cartesian_tool_translation` and `cartesian_tool_rotation` offsets are
+  relative to the SDK TCP. An older configuration without these two fields uses
+  `tool_translation` and `tool_rotation` in Cartesian mode. For real hardware in
+  Cartesian mode, set `kinova_frame_type` to match the Kinova SDK GUI. The default
+  is `rotating`. The driver checks the firmware setting at startup.
 
 Connect exactly one arm and close the Kinova SDK GUI before launching.
 Initialize the fingers with the native Kinova joystick before launching; opening
@@ -67,22 +77,25 @@ required configuration; missing settings cause a startup error.
 
 Rebuild and restart after changing configuration.
 
-To exercise startup offline, run the same loop against the bundled MuJoCo model
-with camera and policy inputs disabled.
+To exercise startup offline, select a driver with camera and policy inputs
+disabled. The OSC mock uses the bundled MuJoCo model. The Cartesian mock uses the
+original kinematic mock.
 
 ```bash
-./scripts/run.sh sim:=mock launch_cameras:=false run_policy:=false
+./scripts/run.sh controller:=osc sim:=mock launch_cameras:=false run_policy:=false
+./scripts/run.sh controller:=cartesian sim:=mock launch_cameras:=false run_policy:=false
 ```
 
-## Launch and stop
+## Launch
 
-Stop other robot drivers, then launch the arm and cameras. The policy server
-can be offline; the local control utilities still start:
+Stop other robot drivers, then launch the arm and cameras with your selected mode.
+Each launch starts one arm driver. To switch modes, stop the stack with Ctrl-C and
+relaunch with the other `controller` value.
 
 ```bash
 ./scripts/run.sh \
-  sim:=real view_camera_images:=true ssh_target:=<SSH ALIAS> \
-  instruction:='<TASK INSTRUCTION>'
+  controller:=osc sim:=real view_camera_images:=true ssh_target:=your-ssh-alias \
+  instruction:='Your task instruction'
 ```
 
 Camera drivers start by default. Use `launch_cameras:=false` if they already run
@@ -96,11 +109,12 @@ and both fingers within 2 degrees; a 30-second timeout stops startup.
 `dry_run:=true` only previews these moves. Startup moves are excluded from recordings.
 
 Use `run_policy:=false` to finish initial positioning without policy queries, an
-SSH tunnel, or rollout recording. If startup sent a motion goal, the controller
-keeps holding the arm target until stopped. For example:
+SSH tunnel, or rollout recording. If startup sent a motion goal in OSC mode, it
+holds the arm target until stopped. In Cartesian mode, the driver sends zero arm
+velocity after the action interval.
 
 ```bash
-./scripts/run.sh sim:=real view_camera_images:=true run_policy:=false \
+./scripts/run.sh controller:=cartesian sim:=real view_camera_images:=true run_policy:=false \
   gripper_xyz:='[0.2, -0.25, 0.5]'
 ```
 
@@ -143,9 +157,12 @@ Use Ctrl-C in the rollout terminal to stop the robot stack.
 The eight-value `observation/state` is `[x, y, z, rx, ry, rz, left_finger, right_finger]`:
 world-frame position in metres, a rotation vector in radians, and measured proximal
 finger angles in radians (driver fingers 1, 2). Returned translation and rotation
-deltas use world axes. The client converts them to the SDK base frame and the
-driver applies each delta once to its measured end-effector pose. A zero rotation
-delta retains the previous orientation target, matching `OSC_POSE`.
+deltas use world axes. The client scales them and converts them to the SDK base
+frame. OSC clips the six arm action components to `[-1, 1]` before scaling and
+applies each delta once at the measured end-effector pose. A zero rotation delta
+retains the previous OSC orientation target. Cartesian mode forms an absolute
+target from the latest measured SDK tool pose and scales the arm components
+directly.
 Normalized gripper predictions are clamped to `[-1, 1]` before finger calibration.
 The policy receives RGB arrays as `observation/image` and `observation/wrist_image`,
 and the instruction as `prompt`, matching OpenPI's LIBERO input adapter.
@@ -157,16 +174,21 @@ these periods (zero disables warm-up). Each period starts at that camera's first
 received frame; viewers show images immediately.
 The client executes the first `replan_steps` actions from each prediction, then
 queries the server again using the latest observations. Responses must contain at
-least that many actions; remaining predictions are discarded. This setting does
-not change the server's prediction length. The driver holds the latest arm target
-while inference is pending.
-The client stops if a required stream stops updating
-for `sensor_timeout_s`. The driver recomputes torques every 5 ms with a nominal
-`action_duration_s` of 0.05 s, corresponding to LIBERO's 20 Hz policy rate. It uses
-the model's Coriolis and centrifugal terms and lets Kinova supply gravity
-compensation. The driver caps each torque command and reduces torque in the
-direction of travel as a joint approaches its speed limit. Success reports the
-elapsed arm interval. The target may still be converging after the result.
+least that many actions; remaining predictions are discarded. The client stops if
+a required stream stops updating for `sensor_timeout_s`. Both modes use
+`command_watchdog_s` to stop control when client heartbeats cease.
+
+## Controller behavior
+
+### OSC torque mode
+
+The driver holds the latest arm target while inference is pending. It recomputes
+torques every 5 ms with a nominal `action_duration_s` of 0.05 s, corresponding to
+LIBERO's 20 Hz policy rate. It uses the model's Coriolis and centrifugal terms and
+lets Kinova supply gravity compensation. The driver caps each torque command and
+reduces torque in the direction of travel as a joint approaches its speed limit.
+Success reports the elapsed arm interval. The target may still be converging
+after the result.
 
 Gen2 fingers move in position mode. When the aperture changes, the driver holds
 the arm in joint position mode, pursues the new aperture for up to `finger_motion_s`,
@@ -179,10 +201,23 @@ is in contact or under load. A rejected mode transition faults the driver.
 loss, stale feedback, a speed fault, cancellation, or driver shutdown exit torque
 mode. If the process stops streaming commands, the SDK watchdog is configured to
 return the arm to position mode.
+
+### Native Cartesian mode
+
+The driver converts the absolute target into Cartesian velocities capped by
+`translation_speed_m_s` and `rotation_speed_rad_s`. It streams them through
+`SendBasicTrajectory` every 5 ms for `action_duration_s`, then sends zero arm
+velocity. The firmware handles IK. The driver tracks the latest gripper target
+with bounded finger velocities during and between arm actions. A successful
+result marks the end of the interval. Set `motion_timeout_s` above
+`action_duration_s`.
+
+## Stopping
+
 Allow policy warm-up within `server_timeout_s` (default 30). A server error or
 timeout stops inference while control utilities stay up.
 **Ctrl-C in this terminal stops the stack.**
 After a fault, fix its cause and restart. `dry_run:=true` previews targets without
 sending motion goals; with `sim:=real`, it still connects to hardware.
 
-Keep the hardware E-stop available. The local OSC model has no collision checking.
+Keep the hardware E-stop available. Both modes run without collision checking.

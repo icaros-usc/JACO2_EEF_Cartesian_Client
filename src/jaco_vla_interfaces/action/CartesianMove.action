@@ -1,16 +1,15 @@
 # Header identifies the SDK base frame (j2n6s200_link_base) and command time.
-# Pose is an absolute startup target when pose_delta is empty.
+# Pose is the absolute target for native Cartesian moves and startup positioning.
 geometry_msgs/PoseStamped target
-# Six scaled base-frame components [dx, dy, dz, rx, ry, rz] in metres and radians.
-# OSC applies the delta once at the current measured pose when it accepts the goal.
+# Empty for an absolute target. For an OSC delta, supply six base-frame components
+# [dx, dy, dz, rx, ry, rz] in metres and radians. OSC applies them at goal acceptance.
 float64[<=6] pose_delta
 # Two finger positions in radians, using the existing ADA finger calibration.
-# A changed aperture is pursued in position mode before running the arm in torque mode.
 float64[2] finger_positions
-# Fault timeout; must exceed the driver's arm and finger intervals combined.
+# Fault timeout in seconds. Must exceed action_duration_s plus finger_motion_s in OSC mode.
 float64 timeout_s
 ---
-# Success means the execution interval ended. The driver continues to hold the arm goal.
+# Success indicates the execution interval elapsed.
 bool success
 string message
 ---

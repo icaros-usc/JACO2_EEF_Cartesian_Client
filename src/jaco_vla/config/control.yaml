@@ -12,9 +12,21 @@ vla_client:
     wrist_warmup_s: 5.0  # Discard initial wrist frames while camera colors stabilize.
     server_timeout_s: 30.0  # Allow policy inference, including initial model warm-up.
     sensor_timeout_s: 0.5  # Stop if images, pose or joint feedback stop arriving.
-    motion_timeout_s: 6.0  # Must exceed action_duration_s + finger_motion_s.
+    motion_timeout_s: 6.0  # Must exceed action_duration_s plus finger_motion_s in OSC mode.
 jaco_cartesian:
   ros__parameters:
+    # Shared timing for both controllers.
+    action_duration_s: 0.05  # LIBERO's 20 Hz arm action interval.
+    command_watchdog_s: 0.5  # Stop control if client heartbeats cease.
+
+    # Native Cartesian control. Identity uses the SDK TCP directly.
+    kinova_frame_type: rotating  # Match the SDK GUI (fixed or rotating).
+    cartesian_tool_translation: [0.0, 0.0, 0.0]  # Tool offset in SDK TCP axes (m).
+    cartesian_tool_rotation: [0.0, 0.0, 0.0, 1.0]  # Tool orientation in SDK TCP axes (xyzw).
+    translation_speed_m_s: 0.06
+    rotation_speed_rad_s: 0.3
+
+    # Operational space control.
     # Identity uses robosuite's grip_site directly. Quaternions are [x,y,z,w].
     tool_translation: [0.0, 0.0, 0.0]  # Additional tool-point offset in grip_site axes (m).
     tool_rotation: [0.0, 0.0, 0.0, 1.0]  # Additional tool orientation in grip_site axes.
@@ -24,6 +36,4 @@ jaco_cartesian:
     joint_torque_limits_nm: [8.0, 8.0, 6.0, 3.0, 3.0, 3.0]  # SDK commands, before firmware gravity.
     max_joint_speed_rad_s: 0.6  # Exit if measured speed exceeds this on any arm joint.
     kinova_velocity_scale: 2.0  # Kinova ROS compensates for SDK-reported half-speed.
-    action_duration_s: 0.05  # LIBERO's 20 Hz arm action interval.
     finger_motion_s: 2.8  # Upper bound on a changed aperture's position-mode segment.
-    command_watchdog_s: 0.5  # Stop control if client heartbeats cease.

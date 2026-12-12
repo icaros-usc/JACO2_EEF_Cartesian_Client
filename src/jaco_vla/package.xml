@@ -2,7 +2,7 @@
 <package format="3">
   <name>jaco_vla</name>
   <version>0.1.0</version>
-  <description>Asynchronous VLA inference and Gen2 operational-space torque control</description>
+  <description>Asynchronous VLA inference with selectable Gen2 Cartesian and operational-space control</description>
   <maintainer email="maintainers@example.invalid">Jaco VLA maintainers</maintainer>
   <license>BSD-3-Clause</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
@@ -15,6 +15,7 @@
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
+  <depend>tf2</depend>
   <depend>jaco_vla_interfaces</depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>action_msgs</exec_depend>
