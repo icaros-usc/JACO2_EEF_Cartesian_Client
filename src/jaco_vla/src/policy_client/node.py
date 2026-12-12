@@ -24,7 +24,6 @@ from std_srvs.srv import Trigger
 
 from .core import (
     action_to_base,
-    apply_delta,
     finite_vector,
     normalize_quaternion,
     pose_to_world,
@@ -131,6 +130,8 @@ class VLAClient(Node):
         self.requests = self.responses = 0
         self.latency = 0.0
         self.motion = ActionClient(self, CartesianMove, "/jaco_cartesian/move")
+        self.driver_stop = self.create_client(Trigger, "/jaco_cartesian/stop")
+        self.driver_stop_future = None
         self.current_pose, self.pose_received_at = None, 0.0
         self.create_subscription(
             PoseStamped,
@@ -239,10 +240,10 @@ class VLAClient(Node):
             or time.monotonic() - self.pose_received_at
             > self.config["sensor_timeout_s"]
         ):
-            raise RuntimeError("Missing/stale native Cartesian pose")
+            raise RuntimeError("Missing/stale OSC end-effector pose")
         msg = self.current_pose
         if msg.header.frame_id != BASE_FRAME:
-            raise RuntimeError(f"Native Cartesian pose must use frame {BASE_FRAME}")
+            raise RuntimeError(f"OSC end-effector pose must use frame {BASE_FRAME}")
         p, q = msg.pose.position, msg.pose.orientation
         return finite_vector([p.x, p.y, p.z], 3), normalize_quaternion(
             [q.x, q.y, q.z, q.w]
@@ -259,15 +260,16 @@ class VLAClient(Node):
             or now - self.joint_received_at > self.config["sensor_timeout_s"]
         ):
             raise RuntimeError("Missing/stale complete joint state")
-        for key in ("overview", "wrist"):
-            if (
-                key not in self.images
-                or now - self.images[key][1] > self.config["sensor_timeout_s"]
-            ):
-                raise RuntimeError(f"Missing/stale {key} image")
+        if self.config["run_policy"]:
+            for key in ("overview", "wrist"):
+                if (
+                    key not in self.images
+                    or now - self.images[key][1] > self.config["sensor_timeout_s"]
+                ):
+                    raise RuntimeError(f"Missing/stale {key} image")
         self._pose()
         if not self.motion.server_is_ready():
-            raise RuntimeError("Native Cartesian action server unavailable")
+            raise RuntimeError("OSC Cartesian action server unavailable")
 
     def _start_when_ready(self):
         """Start once after readiness; a later stop or fault requires a restart."""
@@ -303,9 +305,9 @@ class VLAClient(Node):
             )
         if self.initial_target is None:
             self.get_logger().info(
-                "Startup ready; inference started automatically"
+                "Startup ready. Inference started automatically"
                 if self.config["run_policy"]
-                else "Startup ready; policy disabled, remaining idle"
+                else "Startup ready with policy disabled"
             )
 
     def _move_to_initial_pose(self, now):
@@ -328,20 +330,20 @@ class VLAClient(Node):
         ):
             self.initial_target, self.startup_reason = None, ""
             self.get_logger().info(
-                "Initial gripper pose reached and fingers open; starting inference"
+                "Initial gripper pose reached and fingers open. Starting inference"
                 if self.config["run_policy"]
-                else "Initial gripper pose reached and fingers open; policy disabled, remaining idle"
+                else "Initial gripper pose reached and fingers open. Policy disabled"
             )
             return
-        self._send_goal(target_position, target_quaternion, fingers, now)
+        self._send_goal(fingers, now, target=(target_position, target_quaternion))
 
     def _stop_service(self, req, res):
         self.stop("Operator stop")
-        res.success, res.message = True, "Disabled; trajectory cancellation requested"
+        res.success, res.message = True, "Disabled and driver stop requested"
         return res
 
     def stop(self, reason):
-        """Latch a stop, invalidate pending inference, and cancel an accepted goal."""
+        """Latch a stop, invalidate pending inference, and stop the driver."""
         self.startup_pending, self.startup_reason = False, ""
         self.enabled, self.fault, self.phase = False, str(reason), "idle"
         self.initial_target = None
@@ -349,6 +351,8 @@ class VLAClient(Node):
         self.action_plan.clear()
         if self.goal_handle is not None:
             self.goal_handle.cancel_goal_async()
+        if self.driver_stop_future is None and self.driver_stop.service_is_ready():
+            self.driver_stop_future = self.driver_stop.call_async(Trigger.Request())
         self.policy.close()
         self.get_logger().warn(str(reason))
 
@@ -468,15 +472,15 @@ class VLAClient(Node):
             self.stop(f"Client fault: {exc}")
 
     def _dispatch(self, action, now):
-        """Convert a world-frame policy delta into an absolute SDK base-frame goal."""
+        """Clip and scale a world-frame policy delta, then send it in base axes."""
         action_log = (
             "policy action [dx, dy, dz, rx, ry, rz, grip] "
             "(world frame, policy units): "
             f"{np.array2string(action, precision=6, suppress_small=True, max_line_width=160)}"
         )
-        position, quaternion = self._pose()
         step = None
         if self.recorder is not None and not self.config["dry_run"]:
+            position, quaternion = self._pose()
             step = (
                 self.images["overview"][0],
                 self.images["wrist"][0],
@@ -490,7 +494,6 @@ class VLAClient(Node):
             self.config["action_translation_scale"],
             self.config["action_rotation_scale"],
         )
-        target_position, target_quaternion = apply_delta(position, quaternion, action)
         fingers = self.config["finger_open"] + ((action[6] + 1) / 2) * (
             self.config["finger_closed"] - self.config["finger_open"]
         )
@@ -498,24 +501,32 @@ class VLAClient(Node):
             self.get_logger().info(f"DRY RUN {action_log}; no goals sent")
             return
         self.get_logger().info(f"Executing {action_log}")
-        self._send_goal(target_position, target_quaternion, fingers, now, step)
+        self._send_goal(fingers, now, delta=action[:6], step=step)
 
-    def _send_goal(self, target_position, target_quaternion, fingers, now, step=None):
-        """Send one base-frame pose (metres, xyzw) and two finger angles (radians)."""
+    def _send_goal(self, fingers, now, *, delta=None, target=None, step=None):
+        """Send a base-frame delta or initial absolute pose and two finger angles.
+
+        Delta is [metres, axis-angle radians]. Absolute pose is (metres, xyzw).
+        Finger positions are calibrated radians in left, right order.
+        """
         goal = CartesianMove.Goal()
         goal.target.header.frame_id = BASE_FRAME
         goal.target.header.stamp = self.get_clock().now().to_msg()
-        (
-            goal.target.pose.position.x,
-            goal.target.pose.position.y,
-            goal.target.pose.position.z,
-        ) = map(float, target_position)
-        (
-            goal.target.pose.orientation.x,
-            goal.target.pose.orientation.y,
-            goal.target.pose.orientation.z,
-            goal.target.pose.orientation.w,
-        ) = map(float, target_quaternion)
+        if delta is not None:
+            goal.pose_delta = list(map(float, delta))
+        else:
+            position, quaternion = target
+            (
+                goal.target.pose.position.x,
+                goal.target.pose.position.y,
+                goal.target.pose.position.z,
+            ) = map(float, position)
+            (
+                goal.target.pose.orientation.x,
+                goal.target.pose.orientation.y,
+                goal.target.pose.orientation.z,
+                goal.target.pose.orientation.w,
+            ) = map(float, quaternion)
         goal.finger_positions = list(map(float, fingers))
         goal.timeout_s = self.config["motion_timeout_s"]
         self.phase, self.deadline = "executing", now + goal.timeout_s + 2.0
@@ -568,7 +579,14 @@ class VLAClient(Node):
         while (
             rclpy.ok()
             and time.monotonic() < end
-            and (self.goal_handle is not None or self.goal_pending)
+            and (
+                self.goal_handle is not None
+                or self.goal_pending
+                or (
+                    self.driver_stop_future is not None
+                    and not self.driver_stop_future.done()
+                )
+            )
         ):
             rclpy.spin_once(self, timeout_sec=0.05)
         self.worker.shutdown(wait=False, cancel_futures=True)

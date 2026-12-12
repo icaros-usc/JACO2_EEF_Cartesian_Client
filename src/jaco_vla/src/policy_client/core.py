@@ -39,7 +39,7 @@ def pose_to_world(position, quaternion, base_position_world, base_quaternion_wor
 
 
 def action_to_base(action, base_quaternion_world, translation_scale, rotation_scale):
-    """Scale a world-frame policy delta (7,) and rotate it into the SDK base frame.
+    """Clip and scale a world-frame policy delta (7,) and rotate it to the base.
 
     Action is [dx, dy, dz, rx, ry, rz, grip]. The positive scalar scales convert
     policy translation units to metres and rotation-vector units to radians.
@@ -47,6 +47,7 @@ def action_to_base(action, base_quaternion_world, translation_scale, rotation_sc
     Return a new array; displacement deltas need no origin offset and grip is unchanged.
     """
     base_action = finite_vector(action, 7).copy()
+    np.clip(base_action[:6], -1, 1, out=base_action[:6])
     base_action[:3] *= translation_scale
     base_action[3:6] *= rotation_scale
     world_to_base = Rotation.from_quat(

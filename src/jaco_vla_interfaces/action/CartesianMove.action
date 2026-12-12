@@ -1,13 +1,16 @@
-# Absolute policy end-effector pose in the SDK base frame: j2n6s200_link_base.
-# Converted into speed-limited Cartesian velocity for action_duration_s.
+# Header identifies the SDK base frame (j2n6s200_link_base) and command time.
+# Pose is an absolute startup target when pose_delta is empty.
 geometry_msgs/PoseStamped target
+# Six scaled base-frame components [dx, dy, dz, rx, ry, rz] in metres and radians.
+# OSC applies the delta once at the current measured pose when it accepts the goal.
+float64[<=6] pose_delta
 # Two finger positions in radians, using the existing ADA finger calibration.
-# Persist after the arm interval until replaced or control is stopped.
+# A changed aperture is pursued in position mode before running the arm in torque mode.
 float64[2] finger_positions
-# Fault timeout; must exceed the driver action_duration_s.
+# Fault timeout; must exceed the driver's arm and finger intervals combined.
 float64 timeout_s
 ---
-# Success means the execution interval ended, not that the target was reached.
+# Success means the execution interval ended. The driver continues to hold the arm goal.
 bool success
 string message
 ---

@@ -1,11 +1,10 @@
-"""Native Gen2 Cartesian control, observations, and an optional SSH tunnel."""
+"""Gen2 operational-space torque control, observations, and an optional SSH tunnel."""
 
 import math
 from pathlib import Path
 
 import yaml
 from ament_index_python.packages import get_package_share_directory
-from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
     EmitEvent,
@@ -18,6 +17,8 @@ from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+
+from launch import LaunchDescription
 
 
 def required_process(process, reason):
@@ -46,7 +47,7 @@ def configure(context):
         output="screen",
         parameters=[
             LaunchConfiguration("control_config"),
-            {"sim": sim},
+            {"sim": sim, "osc_model": LaunchConfiguration("osc_model")},
         ],
     )
     client_overrides = {
@@ -152,7 +153,7 @@ def configure(context):
         actions.extend(required_process(tunnel, "SSH tunnel exited"))
 
     # Launch order does not guarantee readiness; the client waits for observations.
-    actions.extend(required_process(driver, "Native Cartesian driver exited"))
+    actions.extend(required_process(driver, "OSC torque driver exited"))
     actions.extend(required_process(client, "VLA client exited"))
     return actions
 
@@ -207,7 +208,7 @@ def generate_launch_description():
             "run_policy",
             default_value="true",
             choices=["true", "false"],
-            description="Query and execute policy actions after startup; false only positions the arm and stays idle",
+            description="Query and execute policy actions after startup; false runs startup positioning only",
         ),
         DeclareLaunchArgument(
             "trajectory_dir",
@@ -224,6 +225,11 @@ def generate_launch_description():
             "control_config",
             default_value=str(own / "config" / "control.yaml"),
             description="Driver motion settings and policy client parameters",
+        ),
+        DeclareLaunchArgument(
+            "osc_model",
+            default_value=str(own / "config" / "jaco_osc.xml"),
+            description="MuJoCo dynamics model used by the OSC driver",
         ),
         DeclareLaunchArgument(
             "camera_config",

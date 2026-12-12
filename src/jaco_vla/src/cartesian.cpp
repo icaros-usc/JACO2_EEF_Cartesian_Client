@@ -1,10 +1,4 @@
-// Timed Cartesian velocity control through the Gen2 SDK, as in its GUI example.
-#include <Kinova.API.UsbCommandLayerUbuntu.h>
-#include <fcntl.h>
-#include <sys/file.h>
-#include <tf2/LinearMath/Transform.h>
-#include <unistd.h>
-
+// ROS Cartesian goals with local joint-torque execution through the Gen2 SDK.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -12,6 +6,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <jaco_vla_interfaces/action/cartesian_move.hpp>
 #include <memory>
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -21,169 +16,67 @@
 #include <string>
 #include <vector>
 
+#include "dynamics.hpp"
+#include "kinova_session.hpp"
+
 namespace jaco_vla
 {
 using CartesianMove = jaco_vla_interfaces::action::CartesianMove;
 using GoalHandle = rclcpp_action::ServerGoalHandle<CartesianMove>;
-// All Cartesian messages use the SDK base frame; no world transform is applied.
 constexpr char BASE_FRAME[] = "j2n6s200_link_base";
-// Gen2 finger calibration: 6800 SDK ticks correspond to 80 degrees.
-constexpr double FINGER_TICKS_PER_RADIAN = 6800.0 / (80.0 * M_PI / 180.0);
-// Kinova's velocity-with-fingers callback uses this gain/deadband. The SDK GUI
-// uses 4500 for finger velocity. Keep these SDK details out of policy settings.
-// https://github.com/Kinovarobotics/kinova-ros/blob/noetic-devel/kinova_driver/src/kinova_arm.cpp#L455-L485
-constexpr double FINGER_POSITION_GAIN = 2.0;
+constexpr double CONTROL_PERIOD_S = 0.005;
+constexpr double MAX_FEEDBACK_GAP_S = 0.05;
+constexpr double DEGREES_TO_RADIANS = M_PI / 180.0;
+constexpr double FINGER_TICKS_PER_RADIAN = 6800.0 / (80.0 * DEGREES_TO_RADIANS);
 constexpr double FINGER_TOLERANCE_TICKS = 20.0;
-constexpr double MAX_FINGER_VELOCITY_TICKS_S = 4500.0;
 
-// Monotonic seconds for watchdogs and deadlines; independent of ROS clock changes.
 static double steady_seconds()
 {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-static void check_sdk_result(int code, const char * operation)
+
+static std::array<double, 6> arm_actuators(const AngularPosition & sample)
 {
-  if (code != NO_ERROR_KINOVA) {
-    throw std::runtime_error(std::string(operation) + ": SDK error " + std::to_string(code));
-  }
+  const auto & a = sample.Actuators;
+  return {a.Actuator1, a.Actuator2, a.Actuator3, a.Actuator4, a.Actuator5, a.Actuator6};
 }
-#define CHECK_SDK(call) check_sdk_result(call, #call)
-
-// Required, validated motion settings supplied by control.yaml.
-struct MotionLimits
-{
-  double translation_speed_m_s;
-  double rotation_speed_rad_s;
-  double action_duration_s;
-  double command_watchdog_s;
-};
-
-// Only this object owns a physical SDK connection. Mock mode never opens one.
-class KinovaSession
-{
-public:
-  KinovaSession() = default;
-  KinovaSession(const KinovaSession &) = delete;
-  KinovaSession & operator=(const KinovaSession &) = delete;
-
-  void open(int expected_frame_type)
-  {
-    const auto path = "/tmp/jaco_gen2_usb_" + std::to_string(getuid()) + ".lock";
-    lock_fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (lock_fd_ < 0 || flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
-      throw std::runtime_error(
-        "Another native Jaco driver owns the SDK, or its lock is unavailable");
-    }
-    CHECK_SDK(InitAPI());
-    initialized_ = true;
-    KinovaDevice devices[MAX_KINOVA_DEVICE]{};
-    int status = 0;
-    const int count = GetDevices(devices, status);
-    check_sdk_result(status, "GetDevices");
-    if (count != 1) {
-      throw std::runtime_error(
-        "Expected exactly one connected Kinova arm; found " + std::to_string(count));
-    }
-    if (devices[0].DeviceType != 3 && devices[0].DeviceType != 6) {
-      throw std::runtime_error("Expected a non-spherical Gen2 6DOF Jaco");
-    }
-    CHECK_SDK(SetActiveDevice(devices[0]));
-    QuickStatus quick_status{};
-    CHECK_SDK(GetQuickStatus(quick_status));
-    if (quick_status.ControlFrameType != expected_frame_type) {
-      throw std::runtime_error(
-        "Kinova frame type mismatch: expected " + std::to_string(expected_frame_type) +
-        ", actual " + std::to_string(quick_status.ControlFrameType) +
-        " (0=fixed, 1=rotating). Select the matching mode in the Kinova SDK GUI before launching");
-    }
-    if (quick_status.Finger1Status != 1 || quick_status.Finger2Status != 1) {
-      throw std::runtime_error(
-        "Jaco fingers are not initialized (finger1=" + std::to_string(quick_status.Finger1Status) +
-        ", finger2=" + std::to_string(quick_status.Finger2Status) +
-        "). Use the native Kinova joystick to open and close the gripper, then restart the driver");
-    }
-    // No MoveHome, InitFingers or StartControlAPI during startup.
-  }
-
-  // Stream Cartesian velocities every 5 ms, without clearing the FIFO per sample.
-  void send_velocity(const TrajectoryPoint & point)
-  {
-    const bool starting = !controlling_;
-    controlling_ = true;  // Cleanup must also run if startup fails partway through.
-    if (starting) {
-      CHECK_SDK(EraseAllTrajectories());
-      CHECK_SDK(StartControlAPI());
-      CHECK_SDK(SwitchTrajectoryTorque(POSITION));
-      CHECK_SDK(SetCartesianControl());
-    }
-    CHECK_SDK(SendBasicTrajectory(point));
-  }
-
-  void stop()
-  {
-    if (!controlling_) {
-      return;
-    }
-    TrajectoryPoint neutral{};
-    neutral.InitStruct();
-    neutral.Position.Type = CARTESIAN_VELOCITY;
-    neutral.Position.HandMode = VELOCITY_MODE;
-    // Attempt every cleanup operation even if sending zero velocity fails.
-    const int neutral_result = SendBasicTrajectory(neutral);
-    const int clear_result = EraseAllTrajectories();
-    const int stop_result = StopControlAPI();
-    check_sdk_result(neutral_result, "SendBasicTrajectory(zero velocity)");
-    check_sdk_result(clear_result, "EraseAllTrajectories");
-    check_sdk_result(stop_result, "StopControlAPI");
-    controlling_ = false;
-  }
-
-  ~KinovaSession()
-  {
-    try {
-      stop();
-    } catch (const std::exception & error) {
-      fprintf(stderr, "%s\n", error.what());
-    }
-    if (initialized_) {
-      const int result = CloseAPI();
-      if (result != NO_ERROR_KINOVA) {
-        fprintf(stderr, "CloseAPI: SDK error %d\n", result);
-      }
-    }
-    if (lock_fd_ >= 0) {
-      ::close(lock_fd_);
-    }
-  }
-
-private:
-  bool initialized_ = false;
-  bool controlling_ = false;
-  int lock_fd_ = -1;
-};
 
 class CartesianDriver : public rclcpp::Node
 {
 public:
-  CartesianDriver() : Node("jaco_cartesian")
+  CartesianDriver()
+  : Node("jaco_cartesian"),
+    dynamics_(parameter<std::string>("osc_model")),
+    osc_(positive("osc_kp"), positive("osc_damping_ratio"), parameter<bool>("osc_uncouple_pos_ori"))
   {
     const auto sim = parameter<std::string>("sim");
     if (sim != "mock" && sim != "real") {
       throw std::runtime_error("sim must be mock or real");
     }
     use_real_hardware_ = sim == "real";
-    const auto frame_type = parameter<std::string>("kinova_frame_type");
-    if (frame_type != "fixed" && frame_type != "rotating") {
-      throw std::runtime_error("kinova_frame_type must be fixed or rotating");
+    action_duration_s_ = positive("action_duration_s");
+    finger_motion_s_ = positive("finger_motion_s");
+    watchdog_s_ = positive("command_watchdog_s");
+    max_joint_speed_ = positive("max_joint_speed_rad_s");
+    velocity_scale_ = positive("kinova_velocity_scale");
+    const auto limits = vector_parameter("joint_torque_limits_nm", 6);
+    for (std::size_t i = 0; i < torque_limits_.size(); ++i) {
+      if (limits[i] <= 0) {
+        throw std::runtime_error("joint_torque_limits_nm values must be positive");
+      }
+      torque_limits_[i] = limits[i];
     }
-    tool_transform_ = transform_parameter("tool");
-    read_limit("translation_speed_m_s", limits_.translation_speed_m_s);
-    read_limit("rotation_speed_rad_s", limits_.rotation_speed_rad_s);
-    read_limit("action_duration_s", limits_.action_duration_s);
-    read_limit("command_watchdog_s", limits_.command_watchdog_s);
+
+    const auto offset = vector_parameter("tool_translation", 3);
+    tool_offset_ = Eigen::Map<const Vector3>(offset.data());
+    const auto rotation = vector_parameter("tool_rotation", 4);
+    tool_rotation_ = rotation_matrix(rotation[0], rotation[1], rotation[2], rotation[3]);
     if (use_real_hardware_) {
-      sdk_.open(frame_type == "fixed" ? 0 : 1);
+      sdk_.open();
+    } else {
+      joint_positions_ = dynamics_.home();
     }
+
     pose_publisher_ =
       create_publisher<geometry_msgs::msg::PoseStamped>("~/pose", rclcpp::SensorDataQoS());
     joint_publisher_ =
@@ -195,7 +88,7 @@ public:
       "~/stop", [this](
                   const std::shared_ptr<std_srvs::srv::Trigger::Request>,
                   std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
-        abort("Operator stop; restart the driver to run again");
+        abort("Operator stop. Restart the driver to run again");
         response->success = fault_.find("stop failed:") == std::string::npos;
         response->message = fault_;
       });
@@ -210,33 +103,21 @@ public:
           goal_reserved_ = true;
           return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
         } catch (const std::exception & error) {
-          RCLCPP_WARN(get_logger(), "Rejected Cartesian goal: %s", error.what());
+          RCLCPP_WARN(get_logger(), "Rejected OSC goal: %s", error.what());
           return rclcpp_action::GoalResponse::REJECT;
         }
       },
-      [this](std::shared_ptr<GoalHandle>) {
-        try {
-          stop();
-          return rclcpp_action::CancelResponse::ACCEPT;
-        } catch (const std::exception & error) {
-          abort(error.what());
-          return rclcpp_action::CancelResponse::REJECT;
-        }
-      },
+      [](std::shared_ptr<GoalHandle>) { return rclcpp_action::CancelResponse::ACCEPT; },
       [this](std::shared_ptr<GoalHandle> handle) { dispatch(handle); });
     timer_ = create_wall_timer(std::chrono::milliseconds(5), [this]() { tick(); });
-    RCLCPP_INFO(
-      get_logger(), "Native Cartesian endpoint ready; sim=%s; kinova_frame_type=%s; firmware IK",
-      sim.c_str(), frame_type.c_str());
+    RCLCPP_INFO(get_logger(), "OSC torque endpoint ready (sim=%s)", sim.c_str());
   }
 
-  void shutdown()
-  {
-    stop();  // SDK cleanup works even after SIGINT shuts down the ROS context.
-    RCLCPP_INFO(get_logger(), "Driver shutdown; native FIFO cleared");
-  }
+  void shutdown() { stop(); }
 
 private:
+  enum class Mode { idle, fingers, arm };
+
   template <typename T>
   T parameter(const std::string & name)
   {
@@ -245,55 +126,37 @@ private:
     try {
       return declare_parameter<T>(name, descriptor);
     } catch (const rclcpp::exceptions::UninitializedStaticallyTypedParameterException &) {
-      throw std::runtime_error(
-        "Missing required parameter '" + name + "'; load control.yaml and supply launch arguments");
+      throw std::runtime_error("Missing required parameter '" + name + "'; load control.yaml");
     }
   }
 
-  // Read a required, read-only limit and reject nonfinite or nonpositive values.
-  void read_limit(const std::string & name, double & value)
+  double positive(const std::string & name)
   {
-    value = parameter<double>(name);
+    const double value = parameter<double>(name);
     if (!std::isfinite(value) || value <= 0) {
       throw std::runtime_error(name + " must be finite and positive");
     }
+    return value;
   }
+
+  static bool finite(double value) { return std::isfinite(value); }
 
   std::vector<double> vector_parameter(const std::string & name, std::size_t size)
   {
     const auto result = parameter<std::vector<double>>(name);
-    if (result.size() != size || !std::all_of(result.begin(), result.end(), [](double v) {
-          return std::isfinite(v);
-        })) {
+    if (result.size() != size || !std::all_of(result.begin(), result.end(), finite)) {
       throw std::runtime_error(name + " has invalid dimensions or values");
     }
     return result;
   }
 
-  tf2::Transform transform_parameter(const std::string & prefix)
+  static Matrix3 rotation_matrix(double x, double y, double z, double w)
   {
-    const auto p = vector_parameter(prefix + "_translation", 3);
-    const auto q = vector_parameter(prefix + "_rotation", 4);
-    return make_transform(p[0], p[1], p[2], q[0], q[1], q[2], q[3]);
-  }
-
-  static tf2::Transform make_transform(
-    double x, double y, double z, double qx, double qy, double qz, double qw)
-  {
-    tf2::Quaternion q(qx, qy, qz, qw);
-    if (
-      !std::isfinite(x + y + z + qx + qy + qz + qw) || !std::isfinite(q.length2()) ||
-      q.length2() < 1e-12) {
-      throw std::runtime_error("Invalid Cartesian pose");
+    const Eigen::Quaterniond q(w, x, y, z);
+    if (!std::isfinite(q.squaredNorm()) || q.squaredNorm() < 1e-12) {
+      throw std::runtime_error("Invalid Cartesian quaternion");
     }
-    return tf2::Transform(q.normalized(), tf2::Vector3(x, y, z));
-  }
-
-  static tf2::Transform make_transform(const geometry_msgs::msg::Pose & p)
-  {
-    return make_transform(
-      p.position.x, p.position.y, p.position.z, p.orientation.x, p.orientation.y, p.orientation.z,
-      p.orientation.w);
+    return q.normalized().toRotationMatrix();
   }
 
   void validate_goal(const CartesianMove::Goal & goal)
@@ -301,11 +164,9 @@ private:
     if (!fault_.empty()) {
       throw std::runtime_error("Driver requires restart: " + fault_);
     }
-    if (steady_seconds() - last_feedback_at_ > 0.5) {
-      throw std::runtime_error("Native feedback unavailable/stale");
-    }
-    if (steady_seconds() - last_heartbeat_at_ > limits_.command_watchdog_s) {
-      throw std::runtime_error("Client heartbeat unavailable/stale");
+    const double time = steady_seconds();
+    if (time - last_feedback_at_ > MAX_FEEDBACK_GAP_S || time - last_heartbeat_at_ > watchdog_s_) {
+      throw std::runtime_error("Joint feedback or client heartbeat unavailable");
     }
     if (goal.target.header.frame_id != BASE_FRAME) {
       throw std::runtime_error(std::string("Goal must use frame ") + BASE_FRAME);
@@ -314,76 +175,26 @@ private:
     if (age < -0.05 || age > 0.5) {
       throw std::runtime_error("Goal timestamp stale or clock mismatch");
     }
-    // Validate finite coordinates and a nonzero quaternion before acceptance.
-    make_transform(goal.target.pose);
-    for (double finger : goal.finger_positions) {
-      if (!std::isfinite(finger) || finger < 0 || finger > 1.51) {
+    if (goal.pose_delta.empty()) {
+      const auto & p = goal.target.pose.position;
+      const auto & q = goal.target.pose.orientation;
+      if (!Vector3(p.x, p.y, p.z).allFinite()) {
+        throw std::runtime_error("Invalid Cartesian position");
+      }
+      rotation_matrix(q.x, q.y, q.z, q.w);
+    } else if (
+      goal.pose_delta.size() != 6 ||
+      !std::all_of(goal.pose_delta.begin(), goal.pose_delta.end(), finite)) {
+      throw std::runtime_error("OSC pose_delta must contain six finite numbers");
+    }
+    for (const double finger : goal.finger_positions) {
+      if (!finite(finger) || finger < 0 || finger > 1.51) {
         throw std::runtime_error("Finger target outside [0, 1.51] radians");
       }
     }
-    if (!std::isfinite(goal.timeout_s) || goal.timeout_s <= limits_.action_duration_s) {
-      throw std::runtime_error("Timeout must be finite and greater than action_duration_s");
+    if (!finite(goal.timeout_s) || goal.timeout_s <= action_duration_s_ + finger_motion_s_) {
+      throw std::runtime_error("Timeout must exceed action_duration_s + finger_motion_s");
     }
-  }
-
-  // Position targets are radians; the SDK finger fields are velocities whenever
-  // the arm uses velocity mode, regardless of the supplied HandMode.
-  static double finger_velocity(double target, double measured)
-  {
-    const double error = (target - measured) * FINGER_TICKS_PER_RADIAN;
-    if (std::abs(error) <= FINGER_TOLERANCE_TICKS) {
-      return 0;
-    }
-    return std::clamp(
-      FINGER_POSITION_GAIN * error, -MAX_FINGER_VELOCITY_TICKS_S, MAX_FINGER_VELOCITY_TICKS_S);
-  }
-
-  // Convert an absolute SDK TCP target into constant velocities for one interval.
-  // Translation is in base axes; angular velocity is in current SDK tool axes.
-  // https://github.com/Kinovarobotics/kinova-ros/issues/154
-  TrajectoryPoint make_velocity_point(
-    const tf2::Transform & native_target, const std::array<double, 2> & fingers) const
-  {
-    TrajectoryPoint point{};
-    point.InitStruct();
-    point.Position.Type = CARTESIAN_VELOCITY;
-    point.Position.HandMode = VELOCITY_MODE;
-    auto & p = point.Position.CartesianPosition;
-    auto linear =
-      (native_target.getOrigin() - native_pose_.getOrigin()) / limits_.action_duration_s;
-    auto delta = (native_pose_.getRotation().inverse() * native_target.getRotation()).normalized();
-    if (delta.w() < 0) {
-      delta *= -1.0;  // Equivalent quaternions must select the same shortest rotation.
-    }
-    auto angular = delta.getAxis() * (delta.getAngle() / limits_.action_duration_s);
-    if (linear.length() > limits_.translation_speed_m_s) {
-      linear *= limits_.translation_speed_m_s / linear.length();
-    }
-    if (angular.length() > limits_.rotation_speed_rad_s) {
-      angular *= limits_.rotation_speed_rad_s / angular.length();
-    }
-    p.X = linear.x();
-    p.Y = linear.y();
-    p.Z = linear.z();
-    p.ThetaX = angular.x();
-    p.ThetaY = angular.y();
-    p.ThetaZ = angular.z();
-    if (!std::isfinite(double(p.X) + p.Y + p.Z + p.ThetaX + p.ThetaY + p.ThetaZ)) {
-      throw std::runtime_error("Invalid Cartesian velocity from target pose");
-    }
-    point.Position.Fingers.Finger1 = finger_velocity(fingers[0], joint_positions_[6]);
-    point.Position.Fingers.Finger2 = finger_velocity(fingers[1], joint_positions_[7]);
-    // BasicTrajectory ignores per-point limits; cap the velocity vectors above.
-    return point;
-  }
-
-  // Refresh finger velocity from feedback until the latest aperture is reached.
-  void update_finger_velocity()
-  {
-    trajectory_point_.Position.Fingers.Finger1 =
-      finger_velocity(target_fingers_[0], joint_positions_[6]);
-    trajectory_point_.Position.Fingers.Finger2 =
-      finger_velocity(target_fingers_[1], joint_positions_[7]);
   }
 
   void dispatch(std::shared_ptr<GoalHandle> handle)
@@ -392,100 +203,162 @@ private:
     try {
       const auto & goal = *handle->get_goal();
       validate_goal(goal);
-      // Targets use the SDK base frame; account only for the tool reference point.
-      native_target_pose_ = make_transform(goal.target.pose) * tool_transform_.inverse();
-      target_fingers_ = goal.finger_positions;
-      trajectory_point_ = make_velocity_point(native_target_pose_, target_fingers_);
-      control_active_ = true;
-      if (use_real_hardware_) {
-        sdk_.send_velocity(trajectory_point_);
-      } else {
-        mock_start_pose_ = native_pose_;
-        mock_moving_ = true;
+      if (mode_ == Mode::idle) {
+        osc_.reset(dynamics_.position, dynamics_.orientation, arm_positions());
       }
-      goal_started_at_ = steady_seconds();
-      deadline_ = goal_started_at_ + goal.timeout_s;
+      if (goal.pose_delta.empty()) {
+        const auto & p = goal.target.pose.position;
+        const auto & q = goal.target.pose.orientation;
+        // Bound the steps toward an absolute startup target at the default policy scales.
+        Vector3 offset = Vector3(p.x, p.y, p.z) - dynamics_.position;
+        const double distance = offset.stableNorm();
+        if (distance > 0.05) {
+          offset *= 0.05 / distance;
+        }
+        const Eigen::AngleAxisd angle(
+          rotation_matrix(q.x, q.y, q.z, q.w) * dynamics_.orientation.transpose());
+        const Matrix3 orientation =
+          Eigen::AngleAxisd(std::min(0.5, angle.angle()), angle.axis()) * dynamics_.orientation;
+        osc_.set_absolute_goal(dynamics_.position + offset, orientation);
+      } else {
+        osc_.set_goal(
+          dynamics_.position, dynamics_.orientation,
+          Eigen::Map<const Vector6>(goal.pose_delta.data()));
+      }
+
+      const bool hand_target_changed =
+        !has_finger_target_ ||
+        std::abs(goal.finger_positions[0] - target_fingers_[0]) * FINGER_TICKS_PER_RADIAN >
+          FINGER_TOLERANCE_TICKS ||
+        std::abs(goal.finger_positions[1] - target_fingers_[1]) * FINGER_TICKS_PER_RADIAN >
+          FINGER_TOLERANCE_TICKS;
+      if (hand_target_changed) {
+        target_fingers_ = goal.finger_positions;
+        has_finger_target_ = true;
+      }
+      mode_ = !fingers_reached() && (hand_target_changed || goal.pose_delta.empty()) ? Mode::fingers
+                                                                                     : Mode::arm;
+      if (mode_ == Mode::fingers && use_real_hardware_) {
+        sdk_.send_finger_position(
+          target_fingers_[0] * FINGER_TICKS_PER_RADIAN,
+          target_fingers_[1] * FINGER_TICKS_PER_RADIAN);
+      }
+      finger_started_at_ = steady_seconds();
+      arm_started_at_ = 0;
+      deadline_ = finger_started_at_ + goal.timeout_s;
     } catch (const std::exception & error) {
       abort(error.what());
     }
   }
 
-  // Read SDK feedback (or the protocol mock); angles returned to ROS are radians.
+  // Unwrap each measured joint continuously. Bias and null-space posture use the same
+  // joint order and sign as the six Kinova SDK actuators and the training model.
   void read_feedback()
   {
-    joint_velocities_.fill(0);
     if (use_real_hardware_) {
-      CartesianPosition cart{};
       AngularPosition joints{}, speed{};
-      CHECK_SDK(GetCartesianPosition(cart));
-      CHECK_SDK(GetAngularPosition(joints));
-      CHECK_SDK(GetAngularVelocity(speed));
-      const auto & p = cart.Coordinates;
-      const auto q = tf2::Quaternion(tf2::Vector3(1, 0, 0), p.ThetaX) *
-                     tf2::Quaternion(tf2::Vector3(0, 1, 0), p.ThetaY) *
-                     tf2::Quaternion(tf2::Vector3(0, 0, 1), p.ThetaZ);
-      native_pose_ = make_transform(p.X, p.Y, p.Z, q.x(), q.y(), q.z(), q.w());
-      const std::array<double, 6> arm{joints.Actuators.Actuator1, joints.Actuators.Actuator2,
-                                      joints.Actuators.Actuator3, joints.Actuators.Actuator4,
-                                      joints.Actuators.Actuator5, joints.Actuators.Actuator6};
-      const std::array<double, 6> vel{speed.Actuators.Actuator1, speed.Actuators.Actuator2,
-                                      speed.Actuators.Actuator3, speed.Actuators.Actuator4,
-                                      speed.Actuators.Actuator5, speed.Actuators.Actuator6};
-      // Select the initial equivalent joint angles near the URDF convention.
-      const std::array<double, 6> middle{0, M_PI, M_PI, 0, 0, 0};
-      for (size_t i = 0; i < arm.size(); ++i) {
-        const double radians = arm[i] * M_PI / 180.0;
-        if (last_feedback_at_ == 0) {
-          joint_wrap_offsets_[i] = 2 * M_PI * std::round((middle[i] - radians) / (2 * M_PI));
-        }
-        joint_positions_[i] = radians + joint_wrap_offsets_[i];
-        joint_velocities_[i] = (vel[i] > 180 ? vel[i] - 360 : vel[i]) * M_PI / 180.0;
+      sdk_.read_feedback(joints, speed);
+      const auto angles = arm_actuators(joints);
+      const auto velocities = arm_actuators(speed);
+      for (std::size_t i = 0; i < angles.size(); ++i) {
+        const double reference = joint_positions_[i];
+        joint_positions_[i] =
+          reference + std::remainder(angles[i] * DEGREES_TO_RADIANS - reference, 2 * M_PI);
+        // Kinova ROS doubles the reported rate for its firmware's half-speed feedback.
+        joint_velocities_[i] =
+          velocity_scale_ * std::remainder(velocities[i], 360.0) * DEGREES_TO_RADIANS;
       }
+      const std::array<double, 2> previous{joint_positions_[6], joint_positions_[7]};
       joint_positions_[6] = joints.Fingers.Finger1 / FINGER_TICKS_PER_RADIAN;
       joint_positions_[7] = joints.Fingers.Finger2 / FINGER_TICKS_PER_RADIAN;
-      joint_velocities_[6] = speed.Fingers.Finger1 / FINGER_TICKS_PER_RADIAN;
-      joint_velocities_[7] = speed.Fingers.Finger2 / FINGER_TICKS_PER_RADIAN;
-    } else if (control_active_) {
-      if (mock_moving_) {
-        // Integrate the same base-linear/tool-angular command, without joint IK.
-        const double elapsed =
-          std::min(steady_seconds() - goal_started_at_, limits_.action_duration_s);
-        const auto & p = trajectory_point_.Position.CartesianPosition;
-        const tf2::Vector3 linear(p.X, p.Y, p.Z), angular(p.ThetaX, p.ThetaY, p.ThetaZ);
-        native_pose_.setOrigin(mock_start_pose_.getOrigin() + linear * elapsed);
-        if (angular.length() > 1e-12) {
-          native_pose_.setRotation(
-            mock_start_pose_.getRotation() *
-            tf2::Quaternion(angular.normalized(), angular.length() * elapsed));
-        }
-        for (size_t i = 0; i < 6; ++i) {
-          joint_velocities_[i] = linear.length() > 1e-12 || angular.length() > 1e-12 ? 0.05 : 0;
-        }
-      }
-      const double dt = steady_seconds() - last_feedback_at_;
-      for (size_t i = 0; i < 2; ++i) {
-        joint_velocities_[6 + i] =
-          finger_velocity(target_fingers_[i], joint_positions_[6 + i]) / FINGER_TICKS_PER_RADIAN;
-        joint_positions_[6 + i] += joint_velocities_[6 + i] * dt;
+      // The Kinova ROS driver does not use the SDK finger velocity fields.
+      const double elapsed = steady_seconds() - last_feedback_at_;
+      if (last_feedback_at_ > 0 && elapsed > 0) {
+        joint_velocities_[6] = (joint_positions_[6] - previous[0]) / elapsed;
+        joint_velocities_[7] = (joint_positions_[7] - previous[1]) / elapsed;
       }
     }
-    for (size_t i = 0; i < joint_positions_.size(); ++i) {
-      if (!std::isfinite(joint_positions_[i]) || !std::isfinite(joint_velocities_[i])) {
-        throw std::runtime_error("Invalid native joint feedback");
-      }
+    if (
+      !std::all_of(joint_positions_.begin(), joint_positions_.end(), finite) ||
+      !std::all_of(joint_velocities_.begin(), joint_velocities_.end(), finite)) {
+      throw std::runtime_error("Nonfinite joint feedback");
     }
-    current_pose_ = native_pose_ * tool_transform_;
     last_feedback_at_ = steady_seconds();
+    dynamics_.update(joint_positions_, joint_velocities_, tool_offset_, tool_rotation_);
+  }
+
+  Eigen::Map<const Vector6> arm_positions() const
+  {
+    return Eigen::Map<const Vector6>(joint_positions_.data());
+  }
+  Eigen::Map<const Vector6> arm_velocities() const
+  {
+    return Eigen::Map<const Vector6>(joint_velocities_.data());
+  }
+
+  double finger_error_ticks(std::size_t i) const
+  {
+    return (target_fingers_[i] - joint_positions_[6 + i]) * FINGER_TICKS_PER_RADIAN;
+  }
+
+  bool fingers_reached() const
+  {
+    return std::abs(finger_error_ticks(0)) <= FINGER_TOLERANCE_TICKS &&
+           std::abs(finger_error_ticks(1)) <= FINGER_TOLERANCE_TICKS;
+  }
+
+  void move_mock_fingers()
+  {
+    joint_velocities_.fill(0);
+    for (std::size_t i = 0; i < target_fingers_.size(); ++i) {
+      const double error = finger_error_ticks(i);
+      if (std::abs(error) > FINGER_TOLERANCE_TICKS) {
+        joint_velocities_[6 + i] = std::clamp(2 * error, -4500.0, 4500.0) / FINGER_TICKS_PER_RADIAN;
+        joint_positions_[6 + i] += CONTROL_PERIOD_S * joint_velocities_[6 + i];
+      }
+    }
+  }
+
+  void send_arm_torques()
+  {
+    if (arm_velocities().cwiseAbs().maxCoeff() > max_joint_speed_) {
+      throw std::runtime_error("OSC joint speed limit exceeded");
+    }
+    // The firmware adds gravity. Keep the reference model's Coriolis/centrifugal term.
+    const Vector6 torque = osc_.torques(
+      dynamics_.position, dynamics_.orientation, dynamics_.jacobian, dynamics_.mass,
+      arm_positions(), arm_velocities(), dynamics_.bias - dynamics_.gravity);
+    if (!torque.allFinite()) {
+      throw std::runtime_error("Nonfinite OSC torques");
+    }
+    std::array<double, 6> command{};
+    for (std::size_t i = 0; i < command.size(); ++i) {
+      const double speed = joint_velocities_[i];
+      const double limit = torque_limits_[i];
+      // Taper torque in the direction of travel as the joint approaches its speed limit.
+      const double assist =
+        limit * std::clamp(2 * (1 - std::abs(speed) / max_joint_speed_), 0.0, 1.0);
+      command[i] = std::clamp(torque(i), speed < 0 ? -assist : -limit, speed > 0 ? assist : limit);
+    }
+    if (use_real_hardware_) {
+      sdk_.send_torque(command);
+    } else {
+      joint_velocities_[6] = joint_velocities_[7] = 0;
+      dynamics_.step_mock(
+        Eigen::Map<const Vector6>(command.data()) + dynamics_.gravity, CONTROL_PERIOD_S,
+        joint_positions_, joint_velocities_);
+    }
   }
 
   void stop()
   {
+    mode_ = Mode::idle;
+    has_finger_target_ = false;
     if (use_real_hardware_) {
       sdk_.stop();
+    } else {
+      joint_velocities_.fill(0);
     }
-    mock_moving_ = false;
-    joint_velocities_.fill(0);
-    control_active_ = false;
   }
 
   void finish(bool success, const std::string & message, bool canceled = false)
@@ -513,19 +386,19 @@ private:
       fault_ += std::string("; stop failed: ") + error.what();
     }
     if (active_goal_) {
-      finish(false, fault_);
+      const bool canceled = active_goal_->is_canceling();
+      finish(false, fault_, canceled);
     }
     RCLCPP_ERROR(get_logger(), "%s", fault_.c_str());
   }
 
-  // Publish SDK-derived arm/finger state and the policy-frame tool pose.
   geometry_msgs::msg::PoseStamped publish_state()
   {
     geometry_msgs::msg::PoseStamped pose_msg;
     pose_msg.header.stamp = now();
     pose_msg.header.frame_id = BASE_FRAME;
-    const auto p = current_pose_.getOrigin();
-    const auto q = current_pose_.getRotation();
+    const auto & p = dynamics_.position;
+    const Eigen::Quaterniond q(dynamics_.orientation);
     pose_msg.pose.position.x = p.x();
     pose_msg.pose.position.y = p.y();
     pose_msg.pose.position.z = p.z();
@@ -548,55 +421,58 @@ private:
     return pose_msg;
   }
 
-  // Stream at the existing 5 ms timer rate, including zero velocity between goals.
-  void update_active_goal(const geometry_msgs::msg::PoseStamped & pose_msg)
+  void update_motion(const geometry_msgs::msg::PoseStamped & pose_msg)
   {
     if (active_goal_ && active_goal_->is_canceling()) {
       stop();
-      finish(false, "Native FIFO cleared; cancellation completed", true);
+      finish(false, "OSC control stopped and cancellation completed", true);
       return;
     }
-    if (!control_active_) {
+    if (mode_ == Mode::idle) {
       return;
     }
     const double time = steady_seconds();
-    if (time - last_heartbeat_at_ > limits_.command_watchdog_s) {
+    if (time - last_heartbeat_at_ > watchdog_s_) {
       throw std::runtime_error("Client heartbeat timeout");
     }
     if (active_goal_ && time > deadline_) {
-      throw std::runtime_error("Cartesian action execution timeout");
+      throw std::runtime_error("OSC action execution timeout");
     }
-    update_finger_velocity();
-    if (!active_goal_) {
-      if (use_real_hardware_) {
-        sdk_.send_velocity(trajectory_point_);
-      }
-      return;
+    if (active_goal_) {
+      auto feedback = std::make_shared<CartesianMove::Feedback>();
+      feedback->current_pose = pose_msg;
+      feedback->finger_positions = {joint_positions_[6], joint_positions_[7]};
+      active_goal_->publish_feedback(feedback);
     }
-    auto feedback = std::make_shared<CartesianMove::Feedback>();
-    feedback->current_pose = pose_msg;
-    feedback->finger_positions = {joint_positions_[6], joint_positions_[7]};
-    active_goal_->publish_feedback(feedback);
-    if (time - goal_started_at_ >= limits_.action_duration_s) {
-      // Only the arm delta expires; keep pursuing the latest gripper aperture.
-      trajectory_point_.Position.CartesianPosition.InitStruct();  // Exact zero, including roundoff.
-      if (use_real_hardware_) {
-        sdk_.send_velocity(trajectory_point_);
+
+    if (mode_ == Mode::fingers) {
+      if (!fingers_reached() && time - finger_started_at_ < finger_motion_s_) {
+        if (!use_real_hardware_) {
+          move_mock_fingers();
+        }
+        return;
       }
-      mock_moving_ = false;
-      std::fill_n(joint_velocities_.begin(), 6, 0);
-      finish(true, "Arm action duration elapsed; gripper target remains active");
-    } else if (use_real_hardware_) {
-      sdk_.send_velocity(trajectory_point_);
+      // A grasped object can prevent closure. Finish the timed finger segment anyway.
+      mode_ = Mode::arm;
+    }
+    if (arm_started_at_ == 0) {
+      arm_started_at_ = time;
+    }
+    send_arm_torques();
+    if (active_goal_ && time - arm_started_at_ >= action_duration_s_) {
+      finish(true, "OSC action duration elapsed. Holding the end-effector target");
     }
   }
 
   void tick()
   {
     try {
+      const double previous_feedback_at = last_feedback_at_;
       read_feedback();
-      const auto pose_msg = publish_state();
-      update_active_goal(pose_msg);
+      if (mode_ != Mode::idle && steady_seconds() - previous_feedback_at > MAX_FEEDBACK_GAP_S) {
+        throw std::runtime_error("OSC feedback loop missed its deadline");
+      }
+      update_motion(publish_state());
     } catch (const std::exception & error) {
       if (fault_ != error.what()) {
         abort(error.what());
@@ -605,20 +481,20 @@ private:
   }
 
   KinovaSession sdk_;
-  bool use_real_hardware_ = false, goal_reserved_ = false, mock_moving_ = false;
-  bool control_active_ = false;
+  JacoDynamics dynamics_;
+  OscController osc_;
+  Mode mode_ = Mode::idle;
+  bool use_real_hardware_ = false, goal_reserved_ = false, has_finger_target_ = false;
   std::string fault_;
-  MotionLimits limits_{};
-  // T_native_tool_policy_end_effector; all poses use the SDK base frame.
-  tf2::Transform tool_transform_;
-  tf2::Transform current_pose_, native_target_pose_, mock_start_pose_;
-  tf2::Transform native_pose_{tf2::Quaternion(0, 0, 0, 1), tf2::Vector3(0, 0, 0.3)};
-  std::array<double, 8> joint_positions_{0, 2, 2, 0, 0, 0, 0.7, 0.7}, joint_velocities_{};
-  std::array<double, 6> joint_wrap_offsets_{};
+  double action_duration_s_, finger_motion_s_, watchdog_s_, max_joint_speed_, velocity_scale_;
+  Vector3 tool_offset_;
+  Matrix3 tool_rotation_;
+  JointState joint_positions_{0, M_PI, M_PI, 0, 0, 0, 0, 0};
+  JointState joint_velocities_{};
+  std::array<double, 6> torque_limits_{};
   std::array<double, 2> target_fingers_{};
-  double last_heartbeat_at_ = 0, last_feedback_at_ = 0, goal_started_at_ = 0;
+  double last_heartbeat_at_ = 0, last_feedback_at_ = 0, finger_started_at_ = 0, arm_started_at_ = 0;
   double deadline_ = 0;
-  TrajectoryPoint trajectory_point_{};
   std::shared_ptr<GoalHandle> active_goal_;
   rclcpp_action::Server<CartesianMove>::SharedPtr action_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_publisher_;
@@ -647,6 +523,5 @@ int main(int argc, char ** argv)
   if (rclcpp::ok()) {
     rclcpp::shutdown();
   }
-
   return 0;
 }

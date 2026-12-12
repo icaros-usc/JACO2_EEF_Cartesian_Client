@@ -1,0 +1,98 @@
+<!--
+  Dynamics model adapted from the robosuite straight_fingers fork at
+  https://github.com/szhaovas/robosuite/tree/9adfc8f20cd3c051fb2b69af55ade4aef2bf14f4
+  Source models: robots/jaco6dof/robot.xml and grippers/jaco_two_finger_gripper.xml.
+  RobotModel's default armature, damping and friction are applied to the six arm
+  joints. The model origin is the robot base. The fixed pedestal, meshes, contacts,
+  actuators, sensors and cameras are omitted.
+
+  MIT License
+  Copyright (c) 2022 Stanford Vision and Learning Lab and UT Robot Perception and Learning Lab
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+-->
+<mujoco model="mounted_jaco6dof">
+  <compiler angle="radian"/>
+  <option timestep="0.002" gravity="0 0 -9.81"/>
+  <default>
+    <default class="arm">
+      <joint axis="0 0 1" damping="0.1" frictionloss="0.1"/>
+    </default>
+    <default class="finger">
+      <joint ref="0.41" range="0 1.51" damping="0.15"/>
+    </default>
+  </default>
+  <worldbody>
+    <body name="j2n6s200_link_0" pos="0 0 0">
+      <inertial pos="0 0 0.05" mass="4" diaginertia="0.4 0.4 0.4"/>
+      <body name="j2n6s200_link_1" pos="0 0 0.15675" quat="0 0 1 0">
+        <inertial pos="0 -0.002 -0.0605" mass="0.7477" diaginertia="0.00152032 0.00152032 0.00059816"/>
+        <joint class="arm" name="j2n6s200_joint_1" armature="5" range="-6.28319 6.28319"/>
+        <body name="j2n6s200_link_2" pos="0 0.0016 -0.11875" quat="0 0 -0.707107 0.707107">
+          <inertial pos="0 -0.2065 -0.01" quat="0.707107 0.707107 0 0" mass="0.99" diaginertia="0.0105022 0.0105022 0.000792"/>
+          <joint class="arm" name="j2n6s200_joint_2" armature="2.5" range="0.820305 5.46288"/>
+          <body name="j2n6s200_link_3" pos="0 -0.41 0" quat="0 0 1 0">
+            <inertial pos="0 0.081 -0.0086" quat="0.707107 0.707107 0 0" mass="0.6763" diaginertia="0.00142022 0.00142022 0.000304335"/>
+            <joint class="arm" name="j2n6s200_joint_3" armature="1.6666666666666667" range="0.331613 5.95157"/>
+            <body name="j2n6s200_link_4" pos="0 0.2073 -0.0114" quat="0 0 -0.707107 0.707107">
+              <inertial pos="0 -0.037 -0.0642" quat="0.5 0.5 -0.5 0.5" mass="0.1785" diaginertia="0.0001428 7.73497e-05 7.73497e-05"/>
+              <joint class="arm" name="j2n6s200_joint_4" armature="1.25" range="-6.28319 6.28319"/>
+              <body name="j2n6s200_link_5" pos="0 -0.03703 -0.06414" quat="0 0 0.5 0.866025">
+                <inertial pos="0 -0.037 -0.0642" quat="0.5 0.5 -0.5 0.5" mass="0.1785" diaginertia="0.0001428 7.73497e-05 7.73497e-05"/>
+                <joint class="arm" name="j2n6s200_joint_5" armature="1" range="-6.28319 6.28319"/>
+                <body name="j2n6s200_link_6" pos="0 -0.03703 -0.06414" quat="0 0 0.5 0.866025">
+                  <inertial pos="0 0 -0.06" quat="0.5 0.5 -0.5 0.5" mass="0.78" diaginertia="0.000624 0.000370499 0.000370499"/>
+                  <joint class="arm" name="j2n6s200_joint_6" armature="0.8333333333333334" range="-6.28319 6.28319"/>
+                  <body name="right_hand" quat="0 0.707105 0.707108 0">
+                    <body name="right_gripper" quat="0.707105 0 0 0.707108">
+                      <inertial pos="0 0 0" mass="1e-6" diaginertia="1e-08 1e-08 1e-08"/>
+                      <body name="palm" quat="0 -1 0 0">
+                        <inertial pos="0 0 -0.06" quat="0.5 0.5 -0.5 0.5" mass="0.99" diaginertia="0.0005816 0.000345324 0.000345324"/>
+                        <body name="eef" pos="0 0 -0.1775" quat="0 0.707105 0.707108 0">
+                          <site name="grip_site"/>
+                        </body>
+                      </body>
+                      <body name="thumb_proximal" pos="0.002786 -0.03126 0.114668" quat="0.95922726 0.262085 0.02762996 -0.10213274">
+                        <inertial pos="0.022 0 0" mass="0.01" diaginertia="7.89997e-07 7.89997e-07 8e-08"/>
+                        <joint class="finger" name="joint_thumb" axis="-1 0 0"/>
+                        <body name="thumb_distal" pos="0 -0.003 0.044">
+                          <inertial pos="0.022 0 0" mass="0.01" diaginertia="7.89997e-07 7.89997e-07 8e-08"/>
+                        </body>
+                      </body>
+                      <body name="index_proximal" pos="0.022256 0.027073 0.114668" quat="0.96181018 -0.25771638 0.0238668 -0.08907205">
+                        <inertial pos="0.022 0 0" mass="0.01" diaginertia="7.89997e-07 7.89997e-07 8e-08"/>
+                        <joint class="finger" name="joint_index" axis="1 0 0"/>
+                        <body name="index_distal" pos="0 0.003 0.044">
+                          <inertial pos="0.022 0 0" mass="0.01" diaginertia="7.89997e-07 7.89997e-07 8e-08"/>
+                        </body>
+                      </body>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <keyframe>
+    <key name="home" qpos="-1.5 2.93 1 -2.09 1.44 1.32 0.4 0.4"/>
+  </keyframe>
+</mujoco>
